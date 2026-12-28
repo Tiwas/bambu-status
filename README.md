@@ -23,7 +23,7 @@ A tiny, native Windows system tray application built in **Rust + Win32 + Direct2
   - **One-click `Snapshot` ↔ `Live` toggle** right in the camera header! Live preview streams continuously only while the Full View popup is open, and immediately stops when hidden or switched to Compact View (0% idle CPU).
   - **Built-in Private FFmpeg Plugin Installer**: For RTSPS printers (**X2D / H2D / H2S / X1C / X1E / P2S**), click **Install Camera Plugin (FFmpeg)** directly in the app or Settings to automatically download and extract only `ffmpeg.exe` into `%APPDATA%\BambuStatus\plugins\` (private to Bambu Status — no system PATH pollution).
   - **P1P / P1S / A1 / A1 mini**: Native pure-Rust live & snapshot TLS JPEG stream on TCP port `6000` (zero external tools needed).
-  - **In-app LAN Video Setup Guide (`?`)**: Built-in step-by-step instructions for enabling **LAN Mode Liveview** on the printer touchscreen (works even while staying connected to Bambu Cloud!).
+  - **In-app Local Video Setup Guide (`?`)**: Built-in step-by-step instructions for enabling **LAN Mode Liveview** over your home Wi-Fi/LAN on the printer touchscreen (`Settings → LAN Only` / `Settings → General` depending on firmware).
   - **Cloud Cover Fallback & Custom HTTP URL**: Falls back to Bambu Cloud print preview when local camera isn't configured, or use any custom HTTP snapshot URL (e.g., `go2rtc`).
   - **Snapshot Frequency Presets**: Choose `Manual only (Off)`, `10s`, `30s`, `1m`, `2m`, `5m`, `10m`, `15m`, or `30m`, plus smart power-saving when idle and hidden.
 - **Windows Integration**:

@@ -1,0 +1,1153 @@
+use crate::config::{ConnectionMode, PrinterModel};
+use crate::i18n::I18n;
+use chrono::{DateTime, Duration, Local};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintState {
+    Offline,
+    Idle,
+    Prepare,
+    Running,
+    Pause,
+    Finish,
+    Failed,
+}
+
+impl Default for PrintState {
+    fn default() -> Self {
+        Self::Offline
+    }
+}
+
+impl PrintState {
+    pub fn from_gcode_state(s: &str) -> Self {
+        match s.to_uppercase().as_str() {
+            "RUNNING" | "RUNNABLE" => Self::Running,
+            "PREPARE" => Self::Prepare,
+            "PAUSE" | "PAUSED" => Self::Pause,
+            "FINISH" | "FINISHED" => Self::Finish,
+            "FAILED" => Self::Failed,
+            "IDLE" | "SLICING" => Self::Idle,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn i18n_key(&self) -> &'static str {
+        match self {
+            Self::Offline => "status.offline",
+            Self::Idle => "status.idle",
+            Self::Prepare => "status.prepare",
+            Self::Running => "status.running",
+            Self::Pause => "status.pause",
+            Self::Finish => "status.finish",
+            Self::Failed => "status.failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TempReading {
+    pub current: f32,
+    pub target: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NozzleInfo {
+    pub id: u8,
+    pub temp: TempReading,
+    pub diameter: String,
+    pub nozzle_type: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FilamentTray {
+    pub id: u8,
+    pub material: String,
+    pub sub_brand: String,
+    pub name: String,
+    /// Primary color as 0xRRGGBB (alpha ignored for swatch). None if empty/unset.
+    pub color_rgb: Option<u32>,
+    /// Optional secondary color for dual-color / gradient filaments.
+    pub color2_rgb: Option<u32>,
+    /// Remaining percentage 0..=100, or None if unknown / non-RFID.
+    pub remain_pct: Option<i32>,
+    pub temp_min: Option<u16>,
+    pub temp_max: Option<u16>,
+}
+
+impl FilamentTray {
+    pub fn is_empty(&self) -> bool {
+        self.material.is_empty() && self.color_rgb.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AmsUnit {
+    pub id: u8,
+    /// Humidity index 1..=5 (5 = driest in Bambu Studio).
+    pub humidity_level: Option<u8>,
+    /// Raw relative humidity percentage if provided.
+    pub humidity_pct: Option<u8>,
+    pub temp_c: Option<f32>,
+    /// Active drying minutes remaining (AMS 2 Pro / AMS HT).
+    pub dry_time_mins: Option<u32>,
+    pub trays: Vec<FilamentTray>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HmsAlert {
+    pub code: String,
+    pub severity: u8, // 1=fatal, 2=serious, 3=common, 4=info
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CameraSnapshot {
+    pub jpeg_bytes: Vec<u8>,
+    pub updated_at: Option<DateTime<Local>>,
+    pub source_label: String,
+    pub status_hint: String,
+    pub fetching: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrinterTelemetry {
+    pub printer_id: String,
+    pub name: String,
+    pub model: PrinterModel,
+    pub connection_mode: ConnectionMode,
+    pub is_demo: bool,
+
+    pub connected: bool,
+    pub connection_error: Option<String>,
+    pub last_update: Option<DateTime<Local>>,
+
+    pub state: PrintState,
+    pub stage_code: i32,
+    pub subtask_name: String,
+    pub gcode_file: String,
+    pub progress_pct: u8,
+    pub remaining_mins: u32,
+    pub layer_num: u32,
+    pub total_layers: u32,
+
+    /// Speed profile: 1=Silent, 2=Standard, 3=Sport, 4=Ludicrous
+    pub speed_level: u8,
+    /// Speed magnitude percentage (e.g. 50, 100, 124, 166)
+    pub speed_mag: u16,
+
+    /// Primary nozzle (single-nozzle printers, or currently active nozzle on dual-nozzle)
+    pub nozzle: TempReading,
+    /// Optional dual-nozzle array (populated for H2D / X2D)
+    pub nozzles: Vec<NozzleInfo>,
+    pub active_nozzle_idx: Option<u8>,
+    pub nozzle_diameter: String,
+    pub nozzle_type: String,
+
+    pub bed: TempReading,
+    pub chamber: TempReading,
+    pub has_chamber_sensor: bool,
+
+    /// Fan speeds normalized 0..=100%
+    pub part_fan_pct: u8,
+    pub aux_fan_pct: u8,
+    pub chamber_fan_pct: u8,
+    pub heatbreak_fan_pct: u8,
+
+    pub wifi_signal: String,
+    pub chamber_light_on: Option<bool>,
+    pub sdcard_present: Option<bool>,
+    pub timelapse_enabled: Option<bool>,
+    pub spaghetti_detector: Option<bool>,
+
+    pub ams_units: Vec<AmsUnit>,
+    pub external_spools: Vec<FilamentTray>,
+    /// Global active tray index: 0..15 for AMS slots (unit*4 + slot), 254/253 = external/aux spool, 255 = none
+    pub active_tray: Option<u16>,
+
+    pub hms_alerts: Vec<HmsAlert>,
+    pub print_error: u64,
+
+    pub camera: CameraSnapshot,
+}
+
+impl PrinterTelemetry {
+    pub fn new(
+        printer_id: String,
+        name: String,
+        model: PrinterModel,
+        connection_mode: ConnectionMode,
+    ) -> Self {
+        let has_chamber_sensor = matches!(
+            model,
+            PrinterModel::H2D
+                | PrinterModel::X2D
+                | PrinterModel::H2S
+                | PrinterModel::X1C
+                | PrinterModel::X1E
+                | PrinterModel::P2S
+        );
+        let nozzles = if model.is_dual_nozzle() {
+            vec![
+                NozzleInfo {
+                    id: 0,
+                    active: true,
+                    ..Default::default()
+                },
+                NozzleInfo {
+                    id: 1,
+                    active: false,
+                    ..Default::default()
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        Self {
+            printer_id,
+            name,
+            model,
+            connection_mode,
+            is_demo: false,
+            connected: false,
+            connection_error: None,
+            last_update: None,
+            state: PrintState::Offline,
+            stage_code: -1,
+            subtask_name: String::new(),
+            gcode_file: String::new(),
+            progress_pct: 0,
+            remaining_mins: 0,
+            layer_num: 0,
+            total_layers: 0,
+            speed_level: 2,
+            speed_mag: 100,
+            nozzle: TempReading::default(),
+            nozzles,
+            active_nozzle_idx: None,
+            nozzle_diameter: String::new(),
+            nozzle_type: String::new(),
+            bed: TempReading::default(),
+            chamber: TempReading::default(),
+            has_chamber_sensor,
+            part_fan_pct: 0,
+            aux_fan_pct: 0,
+            chamber_fan_pct: 0,
+            heatbreak_fan_pct: 0,
+            wifi_signal: String::new(),
+            chamber_light_on: None,
+            sdcard_present: None,
+            timelapse_enabled: None,
+            spaghetti_detector: None,
+            ams_units: Vec::new(),
+            external_spools: Vec::new(),
+            active_tray: None,
+            hms_alerts: Vec::new(),
+            print_error: 0,
+            camera: CameraSnapshot::default(),
+        }
+    }
+
+    /// Generates a rich demo H2D / X2D telemetry state so users can preview the full UI immediately.
+    pub fn demo() -> Self {
+        let mut t = Self::new(
+            "demo-h2d".to_string(),
+            "Bambu X2D / H2D (Demo)".to_string(),
+            PrinterModel::X2D,
+            ConnectionMode::Lan,
+        );
+        t.is_demo = true;
+        t.connected = true;
+        t.last_update = Some(Local::now());
+        t.state = PrintState::Running;
+        t.stage_code = 0;
+        t.subtask_name = "Voron_Cable_Chain_MultiColor.3mf".to_string();
+        t.progress_pct = 64;
+        t.remaining_mins = 74;
+        t.layer_num = 192;
+        t.total_layers = 300;
+        t.speed_level = 3; // Sport
+        t.speed_mag = 124;
+        t.nozzle = TempReading {
+            current: 220.4,
+            target: 220.0,
+        };
+        t.nozzles = vec![
+            NozzleInfo {
+                id: 0,
+                temp: TempReading {
+                    current: 220.4,
+                    target: 220.0,
+                },
+                diameter: "0.4".to_string(),
+                nozzle_type: "hardened_steel".to_string(),
+                active: true,
+            },
+            NozzleInfo {
+                id: 1,
+                temp: TempReading {
+                    current: 175.0,
+                    target: 175.0,
+                },
+                diameter: "0.4".to_string(),
+                nozzle_type: "hardened_steel".to_string(),
+                active: false,
+            },
+        ];
+        t.active_nozzle_idx = Some(0);
+        t.nozzle_diameter = "0.4".to_string();
+        t.nozzle_type = "hardened_steel".to_string();
+        t.bed = TempReading {
+            current: 60.1,
+            target: 60.0,
+        };
+        t.chamber = TempReading {
+            current: 42.3,
+            target: 45.0,
+        };
+        t.has_chamber_sensor = true;
+        t.part_fan_pct = 80;
+        t.aux_fan_pct = 50;
+        t.chamber_fan_pct = 40;
+        t.heatbreak_fan_pct = 100;
+        t.wifi_signal = "-48dBm".to_string();
+        t.chamber_light_on = Some(true);
+        t.sdcard_present = Some(true);
+        t.timelapse_enabled = Some(true);
+        t.spaghetti_detector = Some(true);
+        t.active_tray = Some(1);
+        t.ams_units = vec![
+            AmsUnit {
+                id: 0,
+                humidity_level: Some(4),
+                humidity_pct: Some(18),
+                temp_c: Some(26.4),
+                dry_time_mins: None,
+                trays: vec![
+                    FilamentTray {
+                        id: 0,
+                        material: "PLA".to_string(),
+                        sub_brand: "PLA Matte".to_string(),
+                        name: "Charcoal".to_string(),
+                        color_rgb: Some(0x2B2D30),
+                        color2_rgb: None,
+                        remain_pct: Some(82),
+                        temp_min: Some(190),
+                        temp_max: Some(230),
+                    },
+                    FilamentTray {
+                        id: 1,
+                        material: "PLA".to_string(),
+                        sub_brand: "PLA Basic".to_string(),
+                        name: "Bambu Green".to_string(),
+                        color_rgb: Some(0x00AE42),
+                        color2_rgb: None,
+                        remain_pct: Some(58),
+                        temp_min: Some(190),
+                        temp_max: Some(230),
+                    },
+                    FilamentTray {
+                        id: 2,
+                        material: "PETG".to_string(),
+                        sub_brand: "PETG HF".to_string(),
+                        name: "Signal Orange".to_string(),
+                        color_rgb: Some(0xFF6A13),
+                        color2_rgb: None,
+                        remain_pct: Some(91),
+                        temp_min: Some(230),
+                        temp_max: Some(260),
+                    },
+                    FilamentTray {
+                        id: 3,
+                        material: "PLA".to_string(),
+                        sub_brand: "PLA Silk Dual".to_string(),
+                        name: "Gold / Blue".to_string(),
+                        color_rgb: Some(0xE6B422),
+                        color2_rgb: Some(0x2563EB),
+                        remain_pct: Some(34),
+                        temp_min: Some(210),
+                        temp_max: Some(230),
+                    },
+                ],
+            },
+            AmsUnit {
+                id: 1,
+                humidity_level: Some(5),
+                humidity_pct: Some(12),
+                temp_c: Some(44.8),
+                dry_time_mins: Some(145),
+                trays: vec![
+                    FilamentTray {
+                        id: 0,
+                        material: "ABS".to_string(),
+                        sub_brand: "ABS-GF".to_string(),
+                        name: "Titanium Gray".to_string(),
+                        color_rgb: Some(0x7A828E),
+                        color2_rgb: None,
+                        remain_pct: Some(76),
+                        temp_min: Some(240),
+                        temp_max: Some(270),
+                    },
+                    FilamentTray {
+                        id: 1,
+                        material: "Support".to_string(),
+                        sub_brand: "Support for PLA".to_string(),
+                        name: "White".to_string(),
+                        color_rgb: Some(0xF1F5F9),
+                        color2_rgb: None,
+                        remain_pct: Some(64),
+                        temp_min: Some(190),
+                        temp_max: Some(220),
+                    },
+                    FilamentTray {
+                        id: 2,
+                        material: String::new(),
+                        sub_brand: String::new(),
+                        name: String::new(),
+                        color_rgb: None,
+                        color2_rgb: None,
+                        remain_pct: None,
+                        temp_min: None,
+                        temp_max: None,
+                    },
+                    FilamentTray {
+                        id: 3,
+                        material: "PAHT-CF".to_string(),
+                        sub_brand: "PAHT-CF".to_string(),
+                        name: "Carbon Black".to_string(),
+                        color_rgb: Some(0x18181B),
+                        color2_rgb: None,
+                        remain_pct: Some(45),
+                        temp_min: Some(260),
+                        temp_max: Some(290),
+                    },
+                ],
+            },
+        ];
+        t.external_spools = vec![FilamentTray {
+            id: 254,
+            material: "TPU 95A".to_string(),
+            sub_brand: "TPU 95A HF".to_string(),
+            name: "Crimson Red".to_string(),
+            color_rgb: Some(0xDC2626),
+            color2_rgb: None,
+            remain_pct: None,
+            temp_min: Some(220),
+            temp_max: Some(240),
+        }];
+        t.camera.status_hint = "Demo mode — configure your printer in Settings".to_string();
+        t
+    }
+
+    pub fn display_job_name(&self, i18n: &I18n) -> String {
+        if !self.subtask_name.is_empty() {
+            return self.subtask_name.clone();
+        }
+        if !self.gcode_file.is_empty() {
+            return self
+                .gcode_file
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&self.gcode_file)
+                .to_string();
+        }
+        i18n.t("label.no_job").to_string()
+    }
+
+    pub fn format_remaining(&self) -> String {
+        if self.remaining_mins == 0 {
+            return "--".to_string();
+        }
+        let h = self.remaining_mins / 60;
+        let m = self.remaining_mins % 60;
+        if h > 0 {
+            format!("{h}h {m:02}m")
+        } else {
+            format!("{m}m")
+        }
+    }
+
+    pub fn format_eta(&self) -> String {
+        if self.remaining_mins == 0 || !matches!(self.state, PrintState::Running | PrintState::Prepare)
+        {
+            return "--:--".to_string();
+        }
+        let eta = Local::now() + Duration::minutes(self.remaining_mins as i64);
+        eta.format("%H:%M").to_string()
+    }
+
+    pub fn speed_label<'a>(&self, i18n: &'a I18n) -> &'a str {
+        match self.speed_level {
+            1 => i18n.t("speed.silent"),
+            2 => i18n.t("speed.standard"),
+            3 => i18n.t("speed.sport"),
+            4 => i18n.t("speed.ludicrous"),
+            _ => i18n.t("speed.standard"),
+        }
+    }
+
+    pub fn stage_label<'a>(&self, i18n: &'a I18n) -> &'a str {
+        match self.stage_code {
+            0 => i18n.t("stage.printing"),
+            1 => i18n.t("stage.auto_bed_leveling"),
+            2 => i18n.t("stage.heatbed_preheating"),
+            3 => i18n.t("stage.sweeping_xy"),
+            4 => i18n.t("stage.changing_filament"),
+            5 => i18n.t("stage.m400_pause"),
+            6 => i18n.t("stage.paused_filament_runout"),
+            7 => i18n.t("stage.heating_hotend"),
+            8 => i18n.t("stage.calibrating_extrusion"),
+            9 => i18n.t("stage.scanning_bed"),
+            10 => i18n.t("stage.inspecting_first_layer"),
+            11 => i18n.t("stage.identifying_plate"),
+            12 => i18n.t("stage.calibrating_lidar"),
+            13 => i18n.t("stage.homing"),
+            14 => i18n.t("stage.cleaning_nozzle"),
+            15 => i18n.t("stage.checking_extruder"),
+            16 => i18n.t("stage.paused_user"),
+            17 => i18n.t("stage.front_cover_falling"),
+            19 => i18n.t("stage.calibrating_flow"),
+            20 => i18n.t("stage.paused_nozzle_temp"),
+            21 => i18n.t("stage.paused_bed_temp"),
+            22 => i18n.t("stage.unloading_filament"),
+            24 => i18n.t("stage.loading_filament"),
+            25 => i18n.t("stage.motor_noise_cal"),
+            26 => i18n.t("stage.paused_ams_lost"),
+            27 => i18n.t("stage.paused_heatbreak_fan"),
+            28 => i18n.t("stage.paused_chamber_temp"),
+            29 => i18n.t("stage.cooling_chamber"),
+            30 => i18n.t("stage.paused_gcode"),
+            32 => i18n.t("stage.nozzle_covered"),
+            33 => i18n.t("stage.cutter_error"),
+            34 => i18n.t("stage.first_layer_error"),
+            35 => i18n.t("stage.nozzle_clog"),
+            255 | -1 => i18n.t(self.state.i18n_key()),
+            _ => i18n.t(self.state.i18n_key()),
+        }
+    }
+
+    pub fn format_tooltip(&self, i18n: &I18n) -> String {
+        let state_str = i18n.t(self.state.i18n_key());
+        if !self.connected && !self.is_demo {
+            return format!("{} - {}", self.name, state_str);
+        }
+        let mut tip = match self.state {
+            PrintState::Running | PrintState::Prepare | PrintState::Pause => {
+                format!(
+                    "{}: {} {}% ({})\nN:{:.0}° B:{:.0}°",
+                    self.name,
+                    state_str,
+                    self.progress_pct,
+                    self.format_remaining(),
+                    self.nozzle.current,
+                    self.bed.current
+                )
+            }
+            _ => {
+                format!(
+                    "{}: {}\nN:{:.0}° B:{:.0}°",
+                    self.name, state_str, self.nozzle.current, self.bed.current
+                )
+            }
+        };
+        if self.has_chamber_sensor && self.chamber.current > 0.1 {
+            tip.push_str(&format!(" C:{:.0}°", self.chamber.current));
+        }
+        if tip.chars().count() > 120 {
+            tip = tip.chars().take(120).collect();
+        }
+        tip
+    }
+
+    /// Merges an incoming Bambu Lab MQTT JSON message into this telemetry snapshot.
+    /// Returns true if meaningful state fields were updated.
+    pub fn merge_mqtt_json(&mut self, payload: &[u8]) -> bool {
+        let Ok(root) = serde_json::from_slice::<Value>(payload) else {
+            return false;
+        };
+        let Some(p) = root.get("print") else {
+            return false;
+        };
+        let Some(obj) = p.as_object() else {
+            return false;
+        };
+
+        self.connected = true;
+        self.connection_error = None;
+        self.last_update = Some(Local::now());
+
+        if let Some(s) = obj.get("gcode_state").and_then(|v| v.as_str()) {
+            self.state = PrintState::from_gcode_state(s);
+        }
+        if let Some(v) = json_i64(obj.get("stg_cur")) {
+            self.stage_code = v as i32;
+        }
+        if let Some(s) = obj.get("subtask_name").and_then(|v| v.as_str()) {
+            self.subtask_name = s.to_string();
+        }
+        if let Some(s) = obj.get("gcode_file").and_then(|v| v.as_str()) {
+            self.gcode_file = s.to_string();
+        }
+        if let Some(v) = json_i64(obj.get("mc_percent")) {
+            self.progress_pct = v.clamp(0, 100) as u8;
+        }
+        if let Some(v) = json_i64(obj.get("mc_remaining_time")) {
+            self.remaining_mins = v.max(0) as u32;
+        }
+        if let Some(v) = json_i64(obj.get("layer_num")) {
+            self.layer_num = v.max(0) as u32;
+        }
+        if let Some(v) = json_i64(obj.get("total_layer_num")) {
+            self.total_layers = v.max(0) as u32;
+        }
+        if let Some(v) = json_i64(obj.get("spd_lvl")) {
+            self.speed_level = v.clamp(1, 4) as u8;
+        }
+        if let Some(v) = json_i64(obj.get("spd_mag")) {
+            self.speed_mag = v.clamp(1, 300) as u16;
+        }
+
+        // Standard single-nozzle / primary temperatures
+        if let Some(v) = json_f32(obj.get("nozzle_temper")) {
+            self.nozzle.current = v;
+        }
+        if let Some(v) = json_f32(obj.get("nozzle_target_temper")) {
+            self.nozzle.target = v;
+        }
+        if let Some(v) = json_f32(obj.get("bed_temper")) {
+            self.bed.current = v;
+        }
+        if let Some(v) = json_f32(obj.get("bed_target_temper")) {
+            self.bed.target = v;
+        }
+        if let Some(v) = json_f32(obj.get("chamber_temper")) {
+            self.chamber.current = v;
+            self.has_chamber_sensor = true;
+        }
+        if let Some(v) = json_f32(obj.get("chamber_target_temper")) {
+            self.chamber.target = v;
+            self.has_chamber_sensor = true;
+        }
+
+        // Flat dual-nozzle fields (if firmware emits nozzle_temper_1 / nozzle_temper_2)
+        if obj.contains_key("nozzle_temper_1") || obj.contains_key("nozzle_temper_2") {
+            self.ensure_nozzle_slots(2);
+            if let Some(v) = json_f32(obj.get("nozzle_temper_1")) {
+                self.nozzles[0].temp.current = v;
+            }
+            if let Some(v) = json_f32(obj.get("nozzle_target_temper_1")) {
+                self.nozzles[0].temp.target = v;
+            }
+            if let Some(v) = json_f32(obj.get("nozzle_temper_2")) {
+                self.nozzles[1].temp.current = v;
+            }
+            if let Some(v) = json_f32(obj.get("nozzle_target_temper_2")) {
+                self.nozzles[1].temp.target = v;
+            }
+        }
+        if let Some(s) = obj.get("connected_nozzle").and_then(|v| v.as_str()) {
+            let idx = if s.eq_ignore_ascii_case("right") { 1 } else { 0 };
+            self.set_active_nozzle(idx);
+        }
+        if let Some(v) = json_i64(obj.get("active_extruder").or_else(|| obj.get("active_extrular")))
+        {
+            if v == 0 || v == 1 {
+                self.set_active_nozzle(v as u8);
+            }
+        }
+
+        // H2D / X2D nested `device` object (extruder, ctc chamber heater, nozzle, bed)
+        if let Some(dev) = obj.get("device").and_then(|v| v.as_object()) {
+            self.merge_device_object(dev);
+        }
+
+        // Fallback: if dual-nozzle printer only received top-level nozzle_temper, sync active nozzle
+        if !self.nozzles.is_empty() && self.nozzle.current > 0.5 {
+            let active = self.active_nozzle_idx.unwrap_or(0) as usize;
+            if let Some(n) = self.nozzles.get_mut(active) {
+                if n.temp.current < 1.5 {
+                    n.temp = self.nozzle.clone();
+                }
+            }
+        }
+
+        // Nozzle hardware info
+        if let Some(s) = obj.get("nozzle_diameter").and_then(|v| v.as_str()) {
+            self.nozzle_diameter = s.to_string();
+        }
+        if let Some(s) = obj.get("nozzle_type").and_then(|v| v.as_str()) {
+            self.nozzle_type = s.to_string();
+        }
+
+        // Fans
+        if let Some(v) = json_i64(obj.get("cooling_fan_speed")) {
+            self.part_fan_pct = normalize_fan_pct(v);
+        }
+        if let Some(v) = json_i64(obj.get("big_fan1_speed").or_else(|| obj.get("big_fan1"))) {
+            self.aux_fan_pct = normalize_fan_pct(v);
+        }
+        if let Some(v) = json_i64(obj.get("big_fan2_speed").or_else(|| obj.get("big_fan2"))) {
+            self.chamber_fan_pct = normalize_fan_pct(v);
+        }
+        if let Some(v) = json_i64(obj.get("heatbreak_fan_speed")) {
+            self.heatbreak_fan_pct = normalize_fan_pct(v);
+        }
+
+        // Wi-Fi, SD card, lights, xcam, ipcam
+        if let Some(s) = obj.get("wifi_signal").and_then(|v| v.as_str()) {
+            self.wifi_signal = s.to_string();
+        }
+        if let Some(b) = obj.get("sdcard").and_then(|v| v.as_bool()) {
+            self.sdcard_present = Some(b);
+        }
+        if let Some(lights) = obj.get("lights_report").and_then(|v| v.as_array()) {
+            for light in lights {
+                if light.get("node").and_then(|v| v.as_str()) == Some("chamber_light") {
+                    if let Some(mode) = light.get("mode").and_then(|v| v.as_str()) {
+                        self.chamber_light_on = Some(mode.eq_ignore_ascii_case("on"));
+                    }
+                }
+            }
+        }
+        if let Some(ipcam) = obj.get("ipcam").and_then(|v| v.as_object()) {
+            if let Some(tl) = ipcam.get("timelapse").and_then(|v| v.as_str()) {
+                self.timelapse_enabled = Some(tl.eq_ignore_ascii_case("enable"));
+            }
+        }
+        if let Some(xcam) = obj.get("xcam").and_then(|v| v.as_object()) {
+            if let Some(sp) = xcam.get("spaghetti_detector").and_then(|v| v.as_bool()) {
+                self.spaghetti_detector = Some(sp);
+            }
+        }
+
+        // AMS & External / Aux spools (`vt_tray` object or array, plus `vir_slot` array on H2D/X2D)
+        if let Some(ams_obj) = obj.get("ams").and_then(|v| v.as_object()) {
+            self.merge_ams_object(ams_obj);
+        }
+        if let Some(vt_val) = obj.get("vt_tray") {
+            self.merge_external_spools_value(vt_val);
+        }
+        if let Some(vir_val) = obj.get("vir_slot") {
+            self.merge_external_spools_value(vir_val);
+        }
+
+        // Print errors & HMS
+        if let Some(err) = json_i64(obj.get("print_error")) {
+            self.print_error = err.max(0) as u64;
+        }
+        if let Some(hms_arr) = obj.get("hms").and_then(|v| v.as_array()) {
+            let mut alerts = Vec::new();
+            for item in hms_arr {
+                let attr = json_i64(item.get("attr")).unwrap_or(0) as u64;
+                let code = json_i64(item.get("code")).unwrap_or(0) as u64;
+                if attr != 0 || code != 0 {
+                    let sev = ((code >> 16) & 0xFFFF) as u8;
+                    let formatted = format!(
+                        "HMS_{:04X}-{:04X}-{:04X}-{:04X}",
+                        (attr >> 16) & 0xFFFF,
+                        attr & 0xFFFF,
+                        (code >> 16) & 0xFFFF,
+                        code & 0xFFFF
+                    );
+                    alerts.push(HmsAlert {
+                        code: formatted,
+                        severity: if sev == 0 { 3 } else { sev },
+                    });
+                }
+            }
+            self.hms_alerts = alerts;
+        }
+
+        true
+    }
+
+    fn ensure_nozzle_slots(&mut self, count: usize) {
+        while self.nozzles.len() < count {
+            let id = self.nozzles.len() as u8;
+            self.nozzles.push(NozzleInfo {
+                id,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn set_active_nozzle(&mut self, idx: u8) {
+        self.active_nozzle_idx = Some(idx);
+        for n in &mut self.nozzles {
+            n.active = n.id == idx;
+        }
+    }
+
+    fn merge_device_object(&mut self, dev: &serde_json::Map<String, Value>) {
+        // H2D / X2D active chamber heater (`device.ctc.info.temp`)
+        if let Some(ctc) = dev.get("ctc").and_then(|v| v.as_object()) {
+            if let Some(info) = ctc.get("info").and_then(|v| v.as_object()) {
+                if let Some(raw) = json_i64(info.get("temp")) {
+                    let (cur, tar) = decode_packed_temp(raw);
+                    self.chamber.current = cur;
+                    if tar > 0.0 || raw > 1000 {
+                        self.chamber.target = tar;
+                    }
+                    self.has_chamber_sensor = true;
+                }
+            }
+        }
+
+        // H2D / X2D dual extruder (`device.extruder.info[]` and `device.extruder.state`)
+        if let Some(ext) = dev.get("extruder").and_then(|v| v.as_object()) {
+            if let Some(state_bits) = json_i64(ext.get("state")) {
+                // Bitmask encodes currently active extruder index in bits 4..7 on H2D
+                let active_idx = ((state_bits >> 4) & 0x0F) as u8;
+                if active_idx <= 1 {
+                    self.set_active_nozzle(active_idx);
+                }
+            }
+            if let Some(arr) = ext.get("info").and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    self.ensure_nozzle_slots(arr.len());
+                    for (pos, item) in arr.iter().enumerate() {
+                        let id = json_i64(item.get("id")).unwrap_or(pos as i64) as usize;
+                        if id >= self.nozzles.len() {
+                            self.ensure_nozzle_slots(id + 1);
+                        }
+                        if let Some(raw) = json_i64(item.get("temp")) {
+                            let (cur, tar) = decode_packed_temp(raw);
+                            self.nozzles[id].temp.current = cur;
+                            if tar > 0.0 || raw > 1000 {
+                                self.nozzles[id].temp.target = tar;
+                            }
+                        }
+                        // Note: `hnow` / `htar` on H2D/X2D are hotend indices (0/1), NOT temperatures!
+                    }
+                    // Keep primary `nozzle` in sync with active nozzle if top-level wasn't sent
+                    let active = self.active_nozzle_idx.unwrap_or(0) as usize;
+                    if let Some(n) = self.nozzles.get(active) {
+                        if n.temp.current > 0.0 {
+                            self.nozzle = n.temp.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        // H2D nozzle hardware info (`device.nozzle.info[]`)
+        if let Some(noz) = dev.get("nozzle").and_then(|v| v.as_object()) {
+            if let Some(arr) = noz.get("info").and_then(|v| v.as_array()) {
+                self.ensure_nozzle_slots(arr.len());
+                for (pos, item) in arr.iter().enumerate() {
+                    let id = json_i64(item.get("id")).unwrap_or(pos as i64) as usize;
+                    if id >= self.nozzles.len() {
+                        self.ensure_nozzle_slots(id + 1);
+                    }
+                    if let Some(d) = json_f32(item.get("diameter")) {
+                        self.nozzles[id].diameter = format!("{d:.1}");
+                    } else if let Some(d) = item.get("diameter").and_then(|v| v.as_str()) {
+                        self.nozzles[id].diameter = d.to_string();
+                    }
+                    if let Some(ty) = item.get("type").and_then(|v| v.as_str()) {
+                        self.nozzles[id].nozzle_type = ty.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge_external_spools_value(&mut self, val: &Value) {
+        if let Some(obj) = val.as_object() {
+            let id = json_i64(obj.get("id")).unwrap_or(254) as u8;
+            let tray = if let Some(ex) = self.external_spools.iter_mut().find(|t| t.id == id) {
+                ex
+            } else {
+                self.external_spools.push(FilamentTray {
+                    id,
+                    ..Default::default()
+                });
+                self.external_spools.last_mut().unwrap()
+            };
+            merge_tray_fields(tray, obj);
+        } else if let Some(arr) = val.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let default_id = 254u8.saturating_sub(idx as u8);
+                let id = json_i64(obj.get("id")).unwrap_or(default_id as i64) as u8;
+                let tray = if let Some(ex) = self.external_spools.iter_mut().find(|t| t.id == id) {
+                    ex
+                } else {
+                    self.external_spools.push(FilamentTray {
+                        id,
+                        ..Default::default()
+                    });
+                    self.external_spools.last_mut().unwrap()
+                };
+                merge_tray_fields(tray, obj);
+            }
+        }
+        self.external_spools.sort_by_key(|t| t.id);
+    }
+
+    fn merge_ams_object(&mut self, ams_obj: &serde_json::Map<String, Value>) {
+        if let Some(vir_val) = ams_obj.get("vir_slot") {
+            self.merge_external_spools_value(vir_val);
+        }
+        if let Some(tray_now) = json_i64(ams_obj.get("tray_now")) {
+            if tray_now >= 0 && tray_now <= 255 {
+                self.active_tray = Some(tray_now as u16);
+            }
+        }
+        if let Some(units) = ams_obj.get("ams").and_then(|v| v.as_array()) {
+            for unit_val in units {
+                let Some(u_obj) = unit_val.as_object() else {
+                    continue;
+                };
+                let id = json_i64(u_obj.get("id")).unwrap_or(0) as u8;
+                let unit = if let Some(existing) = self.ams_units.iter_mut().find(|u| u.id == id) {
+                    existing
+                } else {
+                    self.ams_units.push(AmsUnit {
+                        id,
+                        ..Default::default()
+                    });
+                    self.ams_units.last_mut().unwrap()
+                };
+
+                if let Some(h) = json_i64(u_obj.get("humidity")) {
+                    if (1..=5).contains(&h) {
+                        unit.humidity_level = Some(h as u8);
+                    } else if (6..=100).contains(&h) {
+                        unit.humidity_pct = Some(h as u8);
+                    }
+                }
+                if let Some(h_raw) = json_i64(u_obj.get("humidity_raw")) {
+                    if (0..=100).contains(&h_raw) {
+                        unit.humidity_pct = Some(h_raw as u8);
+                    }
+                }
+                if let Some(temp) = json_f32(u_obj.get("temp")) {
+                    unit.temp_c = Some(temp);
+                }
+                if let Some(dry) = json_i64(u_obj.get("dry_time")) {
+                    unit.dry_time_mins = if dry > 0 { Some(dry as u32) } else { None };
+                }
+
+                if let Some(trays) = u_obj.get("tray").and_then(|v| v.as_array()) {
+                    for t_val in trays {
+                        let Some(t_obj) = t_val.as_object() else {
+                            continue;
+                        };
+                        let tid = json_i64(t_obj.get("id")).unwrap_or(0) as u8;
+                        let tray = if let Some(ex) = unit.trays.iter_mut().find(|t| t.id == tid) {
+                            ex
+                        } else {
+                            unit.trays.push(FilamentTray {
+                                id: tid,
+                                ..Default::default()
+                            });
+                            unit.trays.last_mut().unwrap()
+                        };
+                        merge_tray_fields(tray, t_obj);
+                    }
+                    unit.trays.sort_by_key(|t| t.id);
+                }
+            }
+            self.ams_units.sort_by_key(|u| u.id);
+        }
+    }
+}
+
+fn merge_tray_fields(tray: &mut FilamentTray, obj: &serde_json::Map<String, Value>) {
+    if let Some(s) = obj.get("tray_type").and_then(|v| v.as_str()) {
+        tray.material = s.to_string();
+    }
+    if let Some(s) = obj.get("tray_sub_brands").and_then(|v| v.as_str()) {
+        tray.sub_brand = s.to_string();
+    }
+    if let Some(s) = obj.get("tray_name").and_then(|v| v.as_str()) {
+        tray.name = s.to_string();
+    }
+    if let Some(hex) = obj.get("tray_color").and_then(|v| v.as_str()) {
+        tray.color_rgb = parse_hex_rgb(hex);
+    }
+    // Dual / multi-color filament array (`cols: ["RRGGBBAA", "RRGGBBAA"]`)
+    if let Some(cols) = obj.get("cols").and_then(|v| v.as_array()) {
+        if let Some(c1) = cols.first().and_then(|v| v.as_str()).and_then(parse_hex_rgb) {
+            tray.color_rgb = Some(c1);
+        }
+        tray.color2_rgb = cols.get(1).and_then(|v| v.as_str()).and_then(parse_hex_rgb);
+    }
+    if let Some(rem) = json_i64(obj.get("remain")) {
+        tray.remain_pct = if (0..=100).contains(&rem) {
+            Some(rem as i32)
+        } else {
+            None
+        };
+    }
+    if let Some(tmin) = json_i64(obj.get("nozzle_temp_min")) {
+        if tmin > 0 {
+            tray.temp_min = Some(tmin as u16);
+        }
+    }
+    if let Some(tmax) = json_i64(obj.get("nozzle_temp_max")) {
+        if tmax > 0 {
+            tray.temp_max = Some(tmax as u16);
+        }
+    }
+    // If a slot was unloaded (`tray_type` is empty and no color), clear stale fields
+    if obj.contains_key("tray_type")
+        && tray.material.is_empty()
+        && !obj.contains_key("tray_color")
+    {
+        tray.color_rgb = None;
+        tray.color2_rgb = None;
+        tray.remain_pct = None;
+        tray.name.clear();
+        tray.sub_brand.clear();
+    }
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<u32> {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() >= 6 {
+        u32::from_str_radix(&trimmed[0..6], 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Decodes Bambu H2D packed 32-bit temperature `(target << 16) | current`,
+/// or treats small values as plain °C.
+fn decode_packed_temp(raw: i64) -> (f32, f32) {
+    if raw > 1000 {
+        let cur = (raw & 0xFFFF) as i16 as f32;
+        let tar = ((raw >> 16) & 0xFFFF) as i16 as f32;
+        (cur, tar)
+    } else {
+        (raw as f32, 0.0)
+    }
+}
+
+fn normalize_fan_pct(raw: i64) -> u8 {
+    let v = raw.max(0);
+    if v <= 15 {
+        ((v * 100 + 7) / 15) as u8
+    } else {
+        v.min(100) as u8
+    }
+}
+
+fn json_f32(v: Option<&Value>) -> Option<f32> {
+    let v = v?;
+    if let Some(f) = v.as_f64() {
+        Some(f as f32)
+    } else if let Some(s) = v.as_str() {
+        s.parse::<f32>().ok()
+    } else {
+        None
+    }
+}
+
+fn json_i64(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(i) = v.as_i64() {
+        Some(i)
+    } else if let Some(u) = v.as_u64() {
+        Some(u as i64)
+    } else if let Some(f) = v.as_f64() {
+        Some(f.round() as i64)
+    } else if let Some(s) = v.as_str() {
+        s.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_incremental_deltas_and_h2d_dual_nozzles() {
+        let mut t = PrinterTelemetry::new(
+            "p1".into(),
+            "My X2D".into(),
+            PrinterModel::X2D,
+            ConnectionMode::Lan,
+        );
+
+        let full = br#"{
+          "print": {
+            "gcode_state": "RUNNING",
+            "stg_cur": 0,
+            "mc_percent": 42,
+            "mc_remaining_time": 95,
+            "layer_num": 120,
+            "total_layer_num": 300,
+            "spd_lvl": 3,
+            "spd_mag": 124,
+            "bed_temper": 60.5,
+            "bed_target_temper": 60.0,
+            "cooling_fan_speed": "12",
+            "big_fan1_speed": "8",
+            "big_fan2_speed": "15",
+            "device": {
+              "ctc": { "info": { "temp": 2949162 } },
+              "extruder": {
+                "state": 16,
+                "info": [
+                  { "id": 0, "temp": 14418140 },
+                  { "id": 1, "temp": 11468975 }
+                ]
+              }
+            },
+            "ams": {
+              "tray_now": "1",
+              "ams": [{
+                "id": "0",
+                "humidity": "4",
+                "humidity_raw": "19",
+                "temp": "27.5",
+                "tray": [
+                  { "id": "0", "tray_type": "PLA", "tray_color": "FF0000FF", "remain": 80 },
+                  { "id": "1", "tray_type": "PETG", "cols": ["00AE42FF", "2563EBFF"], "remain": 55 }
+                ]
+              }]
+            },
+            "hms": [
+              { "attr": 50331904, "code": 65543 }
+            ]
+          }
+        }"#;
+
+        assert!(t.merge_mqtt_json(full));
+        assert_eq!(t.state, PrintState::Running);
+        assert_eq!(t.progress_pct, 42);
+        assert_eq!(t.part_fan_pct, 80); // 12/15 -> 80%
+        assert_eq!(t.chamber_fan_pct, 100); // 15/15 -> 100%
+        // ctc: (45 << 16) | 42 = 2949162
+        assert_eq!(t.chamber.current, 42.0);
+        assert_eq!(t.chamber.target, 45.0);
+        // extruder 0: (220 << 16) | 220 = 14418140
+        assert_eq!(t.nozzles.len(), 2);
+        assert_eq!(t.nozzles[0].temp.current, 220.0);
+        assert_eq!(t.nozzles[0].temp.target, 220.0);
+        // extruder 1: (175 << 16) | 175 = 11468975
+        assert_eq!(t.nozzles[1].temp.current, 175.0);
+        assert_eq!(t.nozzles[1].temp.target, 175.0);
+        assert_eq!(t.active_nozzle_idx, Some(1));
+        assert_eq!(t.ams_units.len(), 1);
+        assert_eq!(t.ams_units[0].trays[1].color_rgb, Some(0x00AE42));
+        assert_eq!(t.ams_units[0].trays[1].color2_rgb, Some(0x2563EB));
+        assert_eq!(t.hms_alerts.len(), 1);
+        assert_eq!(t.hms_alerts[0].code, "HMS_0300-0100-0001-0007");
+
+        // Incremental delta must preserve existing AMS & nozzle values!
+        let delta = br#"{"print":{"mc_percent":43,"mc_remaining_time":93}}"#;
+        assert!(t.merge_mqtt_json(delta));
+        assert_eq!(t.progress_pct, 43);
+        assert_eq!(t.remaining_mins, 93);
+        assert_eq!(t.ams_units.len(), 1);
+        assert_eq!(t.nozzles[0].temp.current, 220.0);
+    }
+}

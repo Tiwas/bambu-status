@@ -1850,7 +1850,14 @@ impl FlyoutRenderer {
         );
 
         let top = y + 24.0;
-        let extra_install_h = if t.camera.needs_ffmpeg { 34.0 } else { 0.0 };
+        let is_installing = t.camera.install_status.is_some();
+        let extra_install_h = if is_installing {
+            42.0
+        } else if t.camera.needs_ffmpeg {
+            34.0
+        } else {
+            0.0
+        };
         let img_h = (w * 0.49).clamp(186.0, 380.0);
         let box_h = if bmp.is_some() {
             img_h + extra_install_h
@@ -1929,8 +1936,31 @@ impl FlyoutRenderer {
             }
         }
 
-        // One-click private FFmpeg plugin install button inside camera card when needed!
-        if t.camera.needs_ffmpeg {
+        // Persistent download progress bar OR one-click install button inside camera card!
+        if let Some(ref dl_txt) = t.camera.install_status {
+            let pct = t.camera.install_progress_pct.unwrap_or(0).clamp(0, 100);
+            draw_text(
+                rt,
+                &self.f_small_bold,
+                dl_txt,
+                rect(x + 12.0, content_bottom + 2.0, x + w - 12.0, content_bottom + 20.0),
+                rgb(0x86EFAC),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            );
+            let bar = rect(x + 14.0, content_bottom + 24.0, x + w - 14.0, content_bottom + 32.0);
+            fill_round_rect(rt, bar, 4.0, rgb(0x252B36));
+            let fw = (bar.right - bar.left) * (pct as f32 / 100.0);
+            if fw > 2.0 {
+                fill_round_rect(
+                    rt,
+                    rect(bar.left, bar.top, bar.left + fw, bar.bottom),
+                    4.0,
+                    rgb(0x00AE42),
+                );
+            }
+        } else if t.camera.needs_ffmpeg {
             let btn_r = rect(x + 14.0, content_bottom + 2.0, x + w - 14.0, top + box_h - 6.0);
             draw_button(
                 rt,

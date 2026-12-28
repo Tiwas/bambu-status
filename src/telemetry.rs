@@ -145,6 +145,8 @@ pub struct CameraSnapshot {
     pub fetching: bool,
     pub is_live_streaming: bool,
     pub needs_ffmpeg: bool,
+    pub install_progress_pct: Option<u8>,
+    pub install_status: Option<String>,
 }
 
 #[derive(Clone, Debug)]

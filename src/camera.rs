@@ -23,7 +23,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+const FFMPEG_ZIP_URLS: &[&str] = &[
+    // Official GyanD essentials build hosted on fast GitHub global CDN (88 MB)
+    "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip",
+    // Official fallback mirror
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveViewState {
@@ -871,27 +876,32 @@ pub async fn install_ffmpeg_plugin<F>(mut on_progress: F) -> Result<PathBuf, Str
 where
     F: FnMut(u8, &str) + Send + 'static,
 {
-    on_progress(0, "Connecting to FFmpeg download server...");
+    on_progress(0, "Connecting to GitHub CDN (FFmpeg plugin)...");
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = client
-        .get(FFMPEG_ZIP_URL)
-        .send()
-        .await
-        .map_err(|e| format!("FFmpeg download failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("FFmpeg server returned HTTP {}", resp.status()));
+    let mut resp_opt = None;
+    let mut last_err = String::from("No download URL succeeded");
+    for &url in FFMPEG_ZIP_URLS {
+        match client.get(url).send().await {
+            Ok(r) if r.status().is_success() => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => last_err = format!("HTTP {} from {url}", r.status()),
+            Err(e) => last_err = format!("{e}"),
+        }
     }
+    let resp = resp_opt.ok_or_else(|| format!("FFmpeg download failed: {last_err}"))?;
 
     let total = resp.content_length().unwrap_or(0);
     let tmp_zip = std::env::temp_dir().join("bambu_status_ffmpeg_essentials.zip");
-    let mut file = std::fs::File::create(&tmp_zip)
+    let raw_file = std::fs::File::create(&tmp_zip)
         .map_err(|e| format!("Failed to create temp file: {e}"))?;
+    let mut file = std::io::BufWriter::with_capacity(256 * 1024, raw_file);
 
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = 0;
@@ -904,12 +914,12 @@ where
         downloaded += chunk.len() as u64;
         if total > 0 {
             let pct = ((downloaded * 90) / total).min(90) as u8;
-            if pct >= last_pct + 2 || pct == 90 {
+            if pct >= last_pct + 1 || pct == 90 {
                 last_pct = pct;
                 on_progress(
                     pct,
                     &format!(
-                        "Downloading FFmpeg plugin... {}% ({:.1}/{:.1} MB)",
+                        "Downloading FFmpeg... {}% ({:.1}/{:.1} MB)",
                         (downloaded * 100) / total,
                         downloaded as f64 / 1_048_576.0,
                         total as f64 / 1_048_576.0
@@ -918,6 +928,7 @@ where
             }
         }
     }
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
     drop(file);
 
     on_progress(92, "Extracting ffmpeg.exe into Bambu Status plugins...");

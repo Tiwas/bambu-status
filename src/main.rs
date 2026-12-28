@@ -166,11 +166,11 @@ impl AppUiState {
         self.tokio_handle.spawn(async move {
             let telem_prog = telem.clone();
             let pid_prog = active_id.clone();
-            let res = camera::install_ffmpeg_plugin(move |_pct, msg| {
+            let res = camera::install_ffmpeg_plugin(move |pct, msg| {
                 if let Ok(mut map) = telem_prog.lock() {
                     if let Some(t) = map.get_mut(&pid_prog) {
-                        t.camera.status_hint = msg.to_string();
-                        t.camera.fetching = true;
+                        t.camera.install_progress_pct = Some(pct);
+                        t.camera.install_status = Some(msg.to_string());
                         t.camera.needs_ffmpeg = false;
                     }
                 }
@@ -190,7 +190,10 @@ impl AppUiState {
                 Ok(_) => {
                     if let Ok(mut map) = telem.lock() {
                         if let Some(t) = map.get_mut(&active_id) {
-                            t.camera.status_hint = "FFmpeg camera plugin installed! Connecting...".to_string();
+                            t.camera.install_progress_pct = None;
+                            t.camera.install_status = None;
+                            t.camera.status_hint =
+                                "FFmpeg camera plugin installed! Connecting...".to_string();
                             t.camera.fetching = false;
                             t.camera.needs_ffmpeg = false;
                         }
@@ -201,6 +204,8 @@ impl AppUiState {
                 Err(e) => {
                     if let Ok(mut map) = telem.lock() {
                         if let Some(t) = map.get_mut(&active_id) {
+                            t.camera.install_progress_pct = None;
+                            t.camera.install_status = None;
                             t.camera.status_hint = format!("FFmpeg install failed: {e}");
                             t.camera.fetching = false;
                             t.camera.needs_ffmpeg = true;

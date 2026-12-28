@@ -1322,6 +1322,25 @@ impl FlyoutRenderer {
             .iter()
             .filter(|e| !e.is_empty_external())
             .collect();
+        if non_empty_ext.is_empty() && !t.external_spools.is_empty() {
+            let row_h = 34.0f32;
+            let r = rect(x, cy, x + w, cy + row_h);
+            fill_round_rect(rt, r, 8.0, rgb(0x14171F));
+            stroke_round_rect(rt, r, 8.0, rgb(0x232834), 1.0);
+            draw_empty_spool_icon(rt, x + 20.0, cy + row_h * 0.5, 9.5);
+            let txt = format!("{}: {}", i18n.t("label.ext_spool"), i18n.t("label.empty"));
+            draw_text(
+                rt,
+                &self.f_small,
+                &txt,
+                rect(x + 38.0, cy, x + w - 12.0, cy + row_h),
+                rgb(0x64748B),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            );
+            cy += row_h + 8.0;
+        }
         for (idx, ext) in non_empty_ext.iter().enumerate() {
             let gid = ext.id as u16;
             let is_active = t.active_tray == Some(gid);
@@ -1547,7 +1566,7 @@ impl FlyoutRenderer {
         w: f32,
         scroll_top: f32,
     ) -> f32 {
-        let card_h = 98.0f32;
+        let card_h = 112.0f32;
         let card = rect(x, y, x + w, y + card_h);
         fill_round_rect(rt, card, 10.0, rgb(0x181C24));
         stroke_round_rect(rt, card, 10.0, rgb(0x252B36), 1.0);
@@ -1597,14 +1616,15 @@ impl FlyoutRenderer {
         let gap = 6.0f32;
         let slot_w = (w - 20.0 - gap * (slot_count as f32 - 1.0)) / slot_count as f32;
         let slot_y = y + 26.0;
-        let slot_h = 64.0f32;
+        let slot_h = 78.0f32;
 
         for (i, tray) in unit.trays.iter().take(4).enumerate() {
             let sx = x + 10.0 + (slot_w + gap) * i as f32;
             let sr = rect(sx, slot_y, sx + slot_w, slot_y + slot_h);
             let global_slot = (unit.id as u16) * 4 + (tray.id as u16);
-            let is_active = active_tray == Some(global_slot);
-            let is_selected = self.selected_spool == Some(global_slot);
+            // Never highlight an empty slot as active
+            let is_active = !tray.is_empty() && active_tray == Some(global_slot);
+            let is_selected = !tray.is_empty() && self.selected_spool == Some(global_slot);
 
             fill_round_rect(
                 rt,
@@ -1657,11 +1677,12 @@ impl FlyoutRenderer {
             }
 
             if tray.is_empty() {
+                draw_empty_spool_icon(rt, sx + slot_w * 0.5, slot_y + 27.0, 10.5);
                 draw_text(
                     rt,
                     &self.f_small,
                     i18n.t("label.empty"),
-                    rect(sx + 4.0, slot_y + 22.0, sx + slot_w - 4.0, slot_y + 44.0),
+                    rect(sx + 4.0, slot_y + 44.0, sx + slot_w - 4.0, slot_y + 60.0),
                     rgb(0x475569),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1686,9 +1707,35 @@ impl FlyoutRenderer {
                     false,
                 );
 
-                // Remaining % bar or color name
+                // Show color name + diameter (e.g. "Brown" or "Black • 1.75")
+                let cname = tray.display_color_name();
+                let sub = if !cname.is_empty() {
+                    if let Some(d) = tray.diameter_mm {
+                        format!("{cname} {d:.2}")
+                    } else {
+                        cname
+                    }
+                } else if let Some(d) = tray.diameter_mm {
+                    format!("{d:.2}mm")
+                } else {
+                    String::new()
+                };
+                if !sub.is_empty() {
+                    draw_text(
+                        rt,
+                        &self.f_small,
+                        &sub,
+                        rect(sx + 3.0, slot_y + 48.0, sx + slot_w - 3.0, slot_y + 62.0),
+                        rgb(0x94A3B8),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false,
+                    );
+                }
+
+                // Remaining % bar at bottom when RFID data is present
                 if let Some(rem) = tray.remain_pct {
-                    let bar = rect(sx + 8.0, slot_y + 52.0, sx + slot_w - 8.0, slot_y + 56.0);
+                    let bar = rect(sx + 8.0, slot_y + 66.0, sx + slot_w - 8.0, slot_y + 70.0);
                     fill_round_rect(rt, bar, 2.0, rgb(0x262C38));
                     let fill_col = tray.color_rgb.map(rgb).unwrap_or_else(|| rgb(0x00AE42));
                     let fw = (bar.right - bar.left) * (rem.clamp(0, 100) as f32 / 100.0);
@@ -1700,17 +1747,6 @@ impl FlyoutRenderer {
                             fill_col,
                         );
                     }
-                } else if !tray.name.is_empty() {
-                    draw_text(
-                        rt,
-                        &self.f_small,
-                        &tray.name,
-                        rect(sx + 4.0, slot_y + 48.0, sx + slot_w - 4.0, slot_y + 61.0),
-                        rgb(0x94A3B8),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        false,
-                    );
                 }
             }
         }
@@ -1818,6 +1854,36 @@ impl FlyoutRenderer {
         }
 
         top + box_h + 10.0
+    }
+}
+
+unsafe fn draw_empty_spool_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) {
+    if let Ok(brush) = rt.CreateSolidColorBrush(&with_alpha(rgb(0x64748B), 0.35), None) {
+        rt.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
+            1.2,
+            None,
+        );
+        rt.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: radius * 0.32,
+                radiusY: radius * 0.32,
+            },
+            &brush,
+            1.0,
+            None,
+        );
     }
 }
 

@@ -1053,7 +1053,7 @@ fn merge_tray_fields(tray: &mut FilamentTray, obj: &serde_json::Map<String, Valu
         tray.color2_rgb = cols.get(1).and_then(|v| v.as_str()).and_then(parse_hex_rgb);
     }
     if let Some(rem) = json_i64(obj.get("remain")) {
-        tray.remain_pct = if (0..=100).contains(&rem) {
+        tray.remain_pct = if (1..=100).contains(&rem) {
             Some(rem as i32)
         } else {
             None

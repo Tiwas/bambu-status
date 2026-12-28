@@ -1565,7 +1565,7 @@ impl FlyoutRenderer {
             rt,
             &self.f_small,
             &meta,
-            rect(x + w * 0.42, y, x + w - 2.0, y + 16.0),
+            rect(x + w * 0.36, y, x + w - 4.0, y + 16.0),
             rgb(0x94A3B8),
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,

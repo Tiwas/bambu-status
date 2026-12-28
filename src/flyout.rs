@@ -36,6 +36,7 @@ pub const COMPACT_HEIGHT_DIP: f32 = 176.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitAction {
     SelectPrinter(usize),
+    SelectSpool(u16),
     ToggleStayOnTop,
     ToggleCompact,
     RefreshCamera,
@@ -70,6 +71,7 @@ pub struct FlyoutRenderer {
     // Interactive layout state
     pub hit_regions: Vec<HitRegion>,
     pub header_bottom_dip: f32,
+    pub selected_spool: Option<u16>,
     pub scroll_y: f32,
     pub content_height: f32,
 }
@@ -114,6 +116,7 @@ impl FlyoutRenderer {
                 cached_cam_bmp: None,
                 hit_regions: Vec::new(),
                 header_bottom_dip: 56.0,
+                selected_spool: None,
                 scroll_y: 0.0,
                 content_height: 500.0,
             })
@@ -521,7 +524,7 @@ impl FlyoutRenderer {
                 y = self.draw_fans_card(&rt, t, i18n, pad, y, inner_w);
 
                 // 5. AMS & FILAMENTS SECTION
-                y = self.draw_filaments_section(&rt, t, i18n, pad, y, inner_w);
+                y = self.draw_filaments_section(&rt, t, i18n, pad, y, inner_w, scroll_top);
 
                 // 6. CAMERA SNAPSHOT SECTION
                 y = self.draw_camera_section(
@@ -1274,13 +1277,14 @@ impl FlyoutRenderer {
     }
 
     unsafe fn draw_filaments_section(
-        &self,
+        &mut self,
         rt: &ID2D1HwndRenderTarget,
         t: &PrinterTelemetry,
         i18n: &I18n,
         x: f32,
         y: f32,
         w: f32,
+        scroll_top: f32,
     ) -> f32 {
         if t.ams_units.is_empty()
             && t.external_spools.iter().all(|e| e.is_empty_external())
@@ -1300,8 +1304,17 @@ impl FlyoutRenderer {
         );
         let mut cy = y + 18.0;
 
+        let mut selected_detail: Option<(String, &FilamentTray)> = None;
+
         for unit in &t.ams_units {
-            cy = self.draw_ams_unit(rt, unit, t.active_tray, i18n, x, cy, w);
+            cy = self.draw_ams_unit(rt, unit, t.active_tray, i18n, x, cy, w, scroll_top);
+            for tray in &unit.trays {
+                let gid = (unit.id as u16) * 4 + (tray.id as u16);
+                if self.selected_spool == Some(gid) && !tray.is_empty() {
+                    let slot_code = format!("{}{}", (b'A' + (unit.id % 26)) as char, tray.id + 1);
+                    selected_detail = Some((format!("AMS {} • {}", unit.id + 1, slot_code), tray));
+                }
+            }
         }
 
         let non_empty_ext: Vec<&FilamentTray> = t
@@ -1310,67 +1323,221 @@ impl FlyoutRenderer {
             .filter(|e| !e.is_empty_external())
             .collect();
         for (idx, ext) in non_empty_ext.iter().enumerate() {
-            let row_h = 34.0f32;
+            let gid = ext.id as u16;
+            let is_active = t.active_tray == Some(gid);
+            let is_selected = self.selected_spool == Some(gid);
+            let row_h = 46.0f32;
             let r = rect(x, cy, x + w, cy + row_h);
-            let is_active = t.active_tray == Some(ext.id as u16);
-            fill_round_rect(rt, r, 8.0, rgb(0x181C24));
+
+            fill_round_rect(
+                rt,
+                r,
+                8.0,
+                if is_selected {
+                    rgb(0x1E2634)
+                } else if is_active {
+                    rgb(0x162920)
+                } else {
+                    rgb(0x181C24)
+                },
+            );
             stroke_round_rect(
                 rt,
                 r,
                 8.0,
-                if is_active { rgb(0x00AE42) } else { rgb(0x252B36) },
-                if is_active { 1.3 } else { 1.0 },
+                if is_selected {
+                    rgb(0x38BDF8)
+                } else if is_active {
+                    rgb(0x00AE42)
+                } else {
+                    rgb(0x252B36)
+                },
+                if is_selected || is_active { 1.3 } else { 1.0 },
             );
-            draw_spool_swatch(rt, x + 18.0, cy + 17.0, 9.0, ext);
+
+            draw_spool_swatch(rt, x + 20.0, cy + row_h * 0.5, 11.0, ext);
+
             let slot_label = if non_empty_ext.len() > 1 {
                 format!("{} #{}", i18n.t("label.ext_spool"), idx + 1)
             } else {
                 i18n.t("label.ext_spool").to_string()
             };
-            let mat = if !ext.sub_brand.is_empty() {
-                ext.sub_brand.as_str()
-            } else if !ext.material.is_empty() {
-                ext.material.as_str()
+            let profile = ext.display_profile();
+            let color_name = ext.display_color_name();
+            let line1 = if !color_name.is_empty() {
+                format!("{slot_label}: {profile} • {color_name}")
             } else {
-                "?"
+                format!("{slot_label}: {profile}")
             };
-            let desc = if !ext.name.is_empty() {
-                format!("{slot_label}: {mat} ({})", ext.name)
-            } else if let Some(hex) = ext.color_rgb {
-                format!("{slot_label}: {mat} (#{hex:06X})")
-            } else {
-                format!("{slot_label}: {mat}")
-            };
+
+            let mut sub_parts = Vec::new();
+            if let (Some(mn), Some(mx)) = (ext.temp_min, ext.temp_max) {
+                sub_parts.push(format!("{mn}–{mx}°C"));
+            }
+            if let Some(bt) = ext.bed_temp {
+                sub_parts.push(format!("Bed {bt}°C"));
+            }
+            if let Some(k) = ext.k_factor {
+                sub_parts.push(format!("K:{k:.3}"));
+            }
+            if let Some(hex) = ext.color_rgb {
+                sub_parts.push(format!("#{hex:06X}"));
+            }
+            let line2 = sub_parts.join("  •  ");
+
             draw_text(
                 rt,
                 &self.f_small_bold,
-                &desc,
-                rect(x + 34.0, cy, x + w - 60.0, cy + row_h),
-                rgb(0xE2E8F0),
+                &line1,
+                rect(x + 38.0, cy + 5.0, x + w - 62.0, cy + 23.0),
+                rgb(0xF1F5F9),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             );
+            draw_text(
+                rt,
+                &self.f_small,
+                &line2,
+                rect(x + 38.0, cy + 23.0, x + w - 62.0, cy + 41.0),
+                rgb(0x94A3B8),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            );
+
             if is_active {
                 draw_text(
                     rt,
                     &self.f_small_bold,
                     i18n.t("label.active"),
-                    rect(x + w - 58.0, cy, x + w - 10.0, cy + row_h),
+                    rect(x + w - 60.0, cy, x + w - 10.0, cy + row_h),
                     rgb(0x4ADE80),
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                     false,
                 );
             }
+
+            if r.bottom > scroll_top {
+                self.hit_regions.push(HitRegion {
+                    rect: rect(r.left, r.top.max(scroll_top), r.right, r.bottom),
+                    action: HitAction::SelectSpool(gid),
+                });
+            }
+
+            if is_selected {
+                selected_detail = Some((slot_label, ext));
+            }
             cy += row_h + 8.0;
+        }
+
+        // Inline Spool Inspector card when user clicks any AMS or Aux spool!
+        if let Some((title, tray)) = selected_detail {
+            cy = self.draw_spool_detail_card(rt, &title, tray, x, cy, w);
         }
 
         cy + 2.0
     }
 
-    unsafe fn draw_ams_unit(
+    unsafe fn draw_spool_detail_card(
         &self,
+        rt: &ID2D1HwndRenderTarget,
+        title: &str,
+        tray: &FilamentTray,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let card_h = 68.0f32;
+        let card = rect(x, y, x + w, y + card_h);
+        fill_round_rect(rt, card, 9.0, rgb(0x161D29));
+        stroke_round_rect(rt, card, 9.0, rgb(0x38BDF8), 1.0);
+
+        draw_spool_swatch(rt, x + 22.0, y + 24.0, 12.0, tray);
+
+        let profile = tray.display_profile();
+        let cname = tray.display_color_name();
+        let hex_str = tray
+            .color_rgb
+            .map(|c| format!("#{c:06X}"))
+            .unwrap_or_default();
+        let header = format!("{title}  —  {profile}");
+        draw_text(
+            rt,
+            &self.f_small_bold,
+            &header,
+            rect(x + 42.0, y + 7.0, x + w - 12.0, y + 24.0),
+            rgb(0xF8FAFC),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        );
+
+        let mut row1 = Vec::new();
+        if !cname.is_empty() {
+            row1.push(format!("{cname} ({hex_str})"));
+        }
+        if !tray.material.is_empty() && !profile.contains(&tray.material) {
+            row1.push(tray.material.clone());
+        }
+        if let Some(rem) = tray.remain_pct {
+            row1.push(format!("Remain: {rem}%"));
+        }
+        if !tray.info_idx.is_empty() {
+            row1.push(format!("ID: {}", tray.info_idx));
+        }
+        draw_text(
+            rt,
+            &self.f_small,
+            &row1.join("  •  "),
+            rect(x + 42.0, y + 25.0, x + w - 12.0, y + 42.0),
+            rgb(0xCBD5E1),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        );
+
+        let mut row2 = Vec::new();
+        if let (Some(mn), Some(mx)) = (tray.temp_min, tray.temp_max) {
+            row2.push(format!("Nozzle: {mn}–{mx}°C"));
+        }
+        if let Some(bt) = tray.bed_temp {
+            row2.push(format!("Bed: {bt}°C"));
+        }
+        if let Some(k) = tray.k_factor {
+            row2.push(format!("K: {k:.3}"));
+        }
+        if let Some(d) = tray.diameter_mm {
+            row2.push(format!("{d:.2}mm"));
+        }
+        if let Some(wg) = tray.weight_g {
+            row2.push(format!("{wg}g"));
+        }
+        if let (Some(dt), Some(dh)) = (tray.drying_temp, tray.drying_time_h) {
+            row2.push(format!("Dry: {dt}°C/{dh}h"));
+        }
+        let row2_str = if row2.is_empty() {
+            "No extra profile metadata reported by printer".to_string()
+        } else {
+            row2.join("  •  ")
+        };
+        draw_text(
+            rt,
+            &self.f_small,
+            &row2_str,
+            rect(x + 12.0, y + 44.0, x + w - 12.0, y + 62.0),
+            rgb(0x94A3B8),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        );
+
+        y + card_h + 8.0
+    }
+
+    unsafe fn draw_ams_unit(
+        &mut self,
         rt: &ID2D1HwndRenderTarget,
         unit: &AmsUnit,
         active_tray: Option<u16>,
@@ -1378,6 +1545,7 @@ impl FlyoutRenderer {
         x: f32,
         y: f32,
         w: f32,
+        scroll_top: f32,
     ) -> f32 {
         let card_h = 98.0f32;
         let card = rect(x, y, x + w, y + card_h);
@@ -1436,20 +1604,40 @@ impl FlyoutRenderer {
             let sr = rect(sx, slot_y, sx + slot_w, slot_y + slot_h);
             let global_slot = (unit.id as u16) * 4 + (tray.id as u16);
             let is_active = active_tray == Some(global_slot);
+            let is_selected = self.selected_spool == Some(global_slot);
 
             fill_round_rect(
                 rt,
                 sr,
                 7.0,
-                if is_active { rgb(0x162920) } else { rgb(0x12151B) },
+                if is_selected {
+                    rgb(0x1E2634)
+                } else if is_active {
+                    rgb(0x162920)
+                } else {
+                    rgb(0x12151B)
+                },
             );
             stroke_round_rect(
                 rt,
                 sr,
                 7.0,
-                if is_active { rgb(0x00AE42) } else { rgb(0x232834) },
-                if is_active { 1.4 } else { 1.0 },
+                if is_selected {
+                    rgb(0x38BDF8)
+                } else if is_active {
+                    rgb(0x00AE42)
+                } else {
+                    rgb(0x232834)
+                },
+                if is_selected || is_active { 1.4 } else { 1.0 },
             );
+
+            if !tray.is_empty() && sr.bottom > scroll_top {
+                self.hit_regions.push(HitRegion {
+                    rect: rect(sr.left, sr.top.max(scroll_top), sr.right, sr.bottom),
+                    action: HitAction::SelectSpool(global_slot),
+                });
+            }
 
             // Slot number badge (A1..A4 or 1..4)
             let slot_code = format!("{}{}", (b'A' + (unit.id % 26)) as char, tray.id + 1);

@@ -767,7 +767,16 @@ unsafe extern "system" fn main_wnd_proc(
                         st.cfg.active_printer_index = idx;
                         let _ = st.cfg.save();
                         st.renderer.scroll_y = 0.0;
+                        st.renderer.selected_spool = None;
                         st.update_tray();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    HitAction::SelectSpool(gid) => {
+                        if st.renderer.selected_spool == Some(gid) {
+                            st.renderer.selected_spool = None;
+                        } else {
+                            st.renderer.selected_spool = Some(gid);
+                        }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     HitAction::ToggleStayOnTop => {

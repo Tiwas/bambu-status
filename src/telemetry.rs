@@ -67,6 +67,7 @@ pub struct FilamentTray {
     pub material: String,
     pub sub_brand: String,
     pub name: String,
+    pub info_idx: String,
     /// Primary color as 0xRRGGBB (alpha ignored for swatch). None if empty/unset.
     pub color_rgb: Option<u32>,
     /// Optional secondary color for dual-color / gradient filaments.
@@ -75,6 +76,12 @@ pub struct FilamentTray {
     pub remain_pct: Option<i32>,
     pub temp_min: Option<u16>,
     pub temp_max: Option<u16>,
+    pub bed_temp: Option<u16>,
+    pub k_factor: Option<f32>,
+    pub diameter_mm: Option<f32>,
+    pub weight_g: Option<u16>,
+    pub drying_temp: Option<u16>,
+    pub drying_time_h: Option<u16>,
 }
 
 impl FilamentTray {
@@ -84,6 +91,29 @@ impl FilamentTray {
 
     pub fn is_empty_external(&self) -> bool {
         self.material.is_empty() && self.sub_brand.is_empty()
+    }
+
+    pub fn display_profile(&self) -> String {
+        if !self.sub_brand.is_empty() {
+            return self.sub_brand.clone();
+        }
+        if let Some(preset) = preset_name_from_idx(&self.info_idx) {
+            return preset.to_string();
+        }
+        if !self.material.is_empty() {
+            return self.material.clone();
+        }
+        "?".to_string()
+    }
+
+    pub fn display_color_name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        if let Some(rgb) = self.color_rgb {
+            return color_name_from_rgb(rgb).to_string();
+        }
+        String::new()
     }
 }
 
@@ -334,44 +364,64 @@ impl PrinterTelemetry {
                         material: "PLA".to_string(),
                         sub_brand: "PLA Matte".to_string(),
                         name: "Charcoal".to_string(),
+                        info_idx: "GFA01".to_string(),
                         color_rgb: Some(0x2B2D30),
-                        color2_rgb: None,
                         remain_pct: Some(82),
                         temp_min: Some(190),
                         temp_max: Some(230),
+                        bed_temp: Some(55),
+                        k_factor: Some(0.020),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 1,
                         material: "PLA".to_string(),
                         sub_brand: "PLA Basic".to_string(),
                         name: "Bambu Green".to_string(),
+                        info_idx: "GFA00".to_string(),
                         color_rgb: Some(0x00AE42),
-                        color2_rgb: None,
                         remain_pct: Some(58),
                         temp_min: Some(190),
                         temp_max: Some(230),
+                        bed_temp: Some(55),
+                        k_factor: Some(0.020),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 2,
                         material: "PETG".to_string(),
                         sub_brand: "PETG HF".to_string(),
                         name: "Signal Orange".to_string(),
+                        info_idx: "GFG02".to_string(),
                         color_rgb: Some(0xFF6A13),
-                        color2_rgb: None,
                         remain_pct: Some(91),
                         temp_min: Some(230),
                         temp_max: Some(260),
+                        bed_temp: Some(70),
+                        k_factor: Some(0.030),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 3,
                         material: "PLA".to_string(),
                         sub_brand: "PLA Silk Dual".to_string(),
                         name: "Gold / Blue".to_string(),
+                        info_idx: "GFA05".to_string(),
                         color_rgb: Some(0xE6B422),
                         color2_rgb: Some(0x2563EB),
                         remain_pct: Some(34),
                         temp_min: Some(210),
                         temp_max: Some(230),
+                        bed_temp: Some(55),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                 ],
             },
@@ -387,44 +437,49 @@ impl PrinterTelemetry {
                         material: "ABS".to_string(),
                         sub_brand: "ABS-GF".to_string(),
                         name: "Titanium Gray".to_string(),
+                        info_idx: "GFB50".to_string(),
                         color_rgb: Some(0x7A828E),
-                        color2_rgb: None,
                         remain_pct: Some(76),
                         temp_min: Some(240),
                         temp_max: Some(270),
+                        bed_temp: Some(90),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 1,
                         material: "Support".to_string(),
                         sub_brand: "Support for PLA".to_string(),
                         name: "White".to_string(),
+                        info_idx: "GFS00".to_string(),
                         color_rgb: Some(0xF1F5F9),
-                        color2_rgb: None,
                         remain_pct: Some(64),
                         temp_min: Some(190),
                         temp_max: Some(220),
+                        bed_temp: Some(55),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(500),
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 2,
-                        material: String::new(),
-                        sub_brand: String::new(),
-                        name: String::new(),
-                        color_rgb: None,
-                        color2_rgb: None,
-                        remain_pct: None,
-                        temp_min: None,
-                        temp_max: None,
+                        ..Default::default()
                     },
                     FilamentTray {
                         id: 3,
                         material: "PAHT-CF".to_string(),
                         sub_brand: "PAHT-CF".to_string(),
                         name: "Carbon Black".to_string(),
+                        info_idx: "GFN04".to_string(),
                         color_rgb: Some(0x18181B),
-                        color2_rgb: None,
                         remain_pct: Some(45),
                         temp_min: Some(260),
                         temp_max: Some(290),
+                        bed_temp: Some(100),
+                        diameter_mm: Some(1.75),
+                        weight_g: Some(1000),
+                        ..Default::default()
                     },
                 ],
             },
@@ -434,11 +489,17 @@ impl PrinterTelemetry {
             material: "TPU 95A".to_string(),
             sub_brand: "TPU 95A HF".to_string(),
             name: "Crimson Red".to_string(),
+            info_idx: "GFU01".to_string(),
             color_rgb: Some(0xDC2626),
-            color2_rgb: None,
-            remain_pct: None,
             temp_min: Some(220),
             temp_max: Some(240),
+            bed_temp: Some(35),
+            k_factor: Some(0.040),
+            diameter_mm: Some(1.75),
+            weight_g: Some(1000),
+            drying_temp: Some(70),
+            drying_time_h: Some(8),
+            ..Default::default()
         }];
         t.camera.status_hint = "Demo mode — configure your printer in Settings".to_string();
         t
@@ -971,6 +1032,9 @@ fn merge_tray_fields(tray: &mut FilamentTray, obj: &serde_json::Map<String, Valu
     if let Some(s) = obj.get("tray_name").and_then(|v| v.as_str()) {
         tray.name = s.to_string();
     }
+    if let Some(s) = obj.get("tray_info_idx").and_then(|v| v.as_str()) {
+        tray.info_idx = s.to_string();
+    }
     if let Some(hex) = obj.get("tray_color").and_then(|v| v.as_str()) {
         tray.color_rgb = parse_hex_rgb(hex);
     }
@@ -998,6 +1062,36 @@ fn merge_tray_fields(tray: &mut FilamentTray, obj: &serde_json::Map<String, Valu
             tray.temp_max = Some(tmax as u16);
         }
     }
+    if let Some(bt) = json_i64(obj.get("bed_temp")) {
+        if bt > 0 {
+            tray.bed_temp = Some(bt as u16);
+        }
+    }
+    if let Some(k) = json_f32(obj.get("k")) {
+        if k > 0.0 {
+            tray.k_factor = Some(k);
+        }
+    }
+    if let Some(d) = json_f32(obj.get("tray_diameter")) {
+        if d > 0.5 {
+            tray.diameter_mm = Some(d);
+        }
+    }
+    if let Some(w) = json_i64(obj.get("tray_weight")) {
+        if w > 0 {
+            tray.weight_g = Some(w as u16);
+        }
+    }
+    if let Some(dt) = json_i64(obj.get("drying_temp")) {
+        if dt > 0 {
+            tray.drying_temp = Some(dt as u16);
+        }
+    }
+    if let Some(dh) = json_i64(obj.get("drying_time")) {
+        if dh > 0 {
+            tray.drying_time_h = Some(dh as u16);
+        }
+    }
     // If a slot was unloaded (`tray_type` is empty and no color), clear stale fields
     if obj.contains_key("tray_type")
         && tray.material.is_empty()
@@ -1022,6 +1116,101 @@ fn parse_hex_rgb(hex: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Maps official Bambu Lab `tray_info_idx` codes to human-readable filament profile names.
+fn preset_name_from_idx(idx: &str) -> Option<&'static str> {
+    match idx.trim() {
+        "GFA00" => Some("Bambu PLA Basic"),
+        "GFA01" => Some("Bambu PLA Matte"),
+        "GFA02" => Some("Bambu PLA Metal"),
+        "GFA03" => Some("Bambu PLA Impact"),
+        "GFA05" => Some("Bambu PLA Silk"),
+        "GFA07" => Some("Bambu PLA Marble"),
+        "GFA08" => Some("Bambu PLA Sparkle"),
+        "GFA09" => Some("Bambu PLA Tough"),
+        "GFA11" => Some("Bambu PLA Aero"),
+        "GFA12" => Some("Bambu PLA Glow"),
+        "GFA50" => Some("Bambu PLA-CF"),
+        "GFA99" => Some("Generic PLA"),
+        "GFG00" => Some("Bambu PETG Basic"),
+        "GFG01" => Some("Bambu PETG Translucent"),
+        "GFG02" => Some("Bambu PETG HF"),
+        "GFG50" => Some("Bambu PETG-CF"),
+        "GFG99" => Some("Generic PETG"),
+        "GFB00" => Some("Bambu ABS"),
+        "GFB01" => Some("Bambu ASA"),
+        "GFB50" => Some("Bambu ABS-GF"),
+        "GFB98" => Some("Generic ASA"),
+        "GFB99" => Some("Generic ABS"),
+        "GFU00" => Some("Bambu TPU 95A HF"),
+        "GFU01" => Some("Bambu TPU 95A"),
+        "GFU99" => Some("Generic TPU"),
+        "GFC00" => Some("Bambu PC"),
+        "GFC99" => Some("Generic PC"),
+        "GFN03" => Some("Bambu PA-CF"),
+        "GFN04" => Some("Bambu PAHT-CF"),
+        "GFN05" => Some("Bambu PA6-CF"),
+        "GFN08" => Some("Bambu PA6-GF"),
+        "GFS00" => Some("Support for PLA"),
+        "GFS01" => Some("Support for PA/PET"),
+        "GFS02" => Some("Support for PLA/PETG"),
+        "GFS03" => Some("Support for ABS"),
+        _ => None,
+    }
+}
+
+/// Maps an RGB hex value to a readable color name (exact Bambu colors + perceptual fallback).
+fn color_name_from_rgb(rgb: u32) -> &'static str {
+    let r = ((rgb >> 16) & 0xFF) as i32;
+    let g = ((rgb >> 8) & 0xFF) as i32;
+    let b = (rgb & 0xFF) as i32;
+
+    if r < 40 && g < 40 && b < 40 {
+        return "Black";
+    }
+    if r > 225 && g > 225 && b > 225 {
+        return "White";
+    }
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c - min_c < 24 {
+        return if max_c > 165 {
+            "Light Gray"
+        } else if max_c > 95 {
+            "Gray"
+        } else {
+            "Dark Gray"
+        };
+    }
+
+    // Nearest named filament swatch
+    let palette: &[(i32, i32, i32, &str)] = &[
+        (0x00, 0xAE, 0x42, "Bambu Green"),
+        (0x16, 0x16, 0x16, "Black"),
+        (0xFF, 0xFF, 0xFF, "White"),
+        (0xC1, 0x2E, 0x1F, "Red"),
+        (0xFF, 0x6A, 0x13, "Orange"),
+        (0xF4, 0xEE, 0x2A, "Yellow"),
+        (0xE6, 0xB4, 0x22, "Gold"),
+        (0x0A, 0x29, 0x89, "Blue"),
+        (0x00, 0x86, 0xD6, "Cyan"),
+        (0x5E, 0x43, 0xB7, "Purple"),
+        (0xE8, 0xAF, 0xCF, "Pink"),
+        (0x9D, 0x43, 0x2C, "Brown"),
+        (0xF7, 0xE6, 0xDE, "Beige"),
+        (0x3F, 0x8E, 0x43, "Green"),
+    ];
+    let mut best = "Custom";
+    let mut best_dist = i32::MAX;
+    for &(pr, pg, pb, name) in palette {
+        let d = (r - pr).pow(2) + (g - pg).pow(2) + (b - pb).pow(2);
+        if d < best_dist {
+            best_dist = d;
+            best = name;
+        }
+    }
+    best
 }
 
 /// Decodes Bambu H2D packed 32-bit temperature `(target << 16) | current`,

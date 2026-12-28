@@ -34,9 +34,16 @@ A tiny, native Windows system tray application built in **Rust + Win32 + Direct2
   - Defaults to **English (`en`)**, includes **Norwegian Bokmål (`nb`)** out of the box.
   - Drop any `<lang>.json` file (copied from [`locales/en.json`](locales/en.json)) into a `locales/` folder next to `bambu-status.exe` (or in `%APPDATA%\BambuStatus\locales\`) and select it in Settings — no recompilation needed!
 
+## Download (Windows)
+
+Don't want to compile from source? Download the latest prebuilt **`bambu-status.exe`** or **`bambu-status-windows-x64.zip`** from the [Releases](../../releases) page!
+
+- Portable, single-file native Windows executable (~2.4 MB, no installer or runtime required).
+- For live RTSPS camera preview on X2D / H2D / X1 / P2S, use the built-in **Install FFmpeg Plugin** button inside Settings.
+
 ## Building from Source
 
-Requires the [Rust toolchain](https://rustup.rs/) on Windows:
+Requires the [Rust toolchain](https://rustup.rs/) on Windows 10/11:
 
 ```powershell
 cargo build --release
@@ -57,6 +64,39 @@ Contributions of all kinds are warmly welcomed:
 - **Model & firmware testing**: Try it on your A1, A1 mini, P1P, P1S, P2S, X1C, X1E, H2D, H2S, or X2D and open an issue if any sensor, fan, AMS/Aux slot, or camera mode behaves differently on your firmware.
 - **New translations**: Copy [`locales/en.json`](locales/en.json) to `locales/<code>.json`, translate the strings, and open a Pull Request.
 - **Feature improvements & bug fixes**: Fork the repo, create a feature branch, run `cargo test` and `cargo build --release`, and submit a Pull Request!
+
+## Porting to macOS / Linux (Forks & PRs Welcome!)
+
+v1 is built specifically with native Windows APIs (`Win32` + `Direct2D` + `DirectWrite` + `WIC`) to keep the footprint under ~2.5 MB RAM and ~2.4 MB disk with zero Electron/WebView overhead.
+
+However, the codebase is cleanly separated so that **the entire Bambu Lab backend is already pure, cross-platform Rust**:
+
+| Layer | Files | Cross-platform? |
+| :--- | :--- | :--- |
+| **Bambu MQTT & Telemetry** | `src/telemetry.rs`, `src/mqtt.rs` | Yes (pure Rust + `rumqttc` + `rustls`) |
+| **Bambu Cloud API (Login + 2FA + Devices)** | `src/cloud.rs` | Yes (pure Rust + `reqwest`) |
+| **LAN Discovery (SSDP + TLS `:8883` probe)** | `src/discovery.rs` | Yes (pure Rust + `socket2` + `tokio-rustls`) |
+| **Camera (TCP `:6000` + RTSPS FFmpeg)** | `src/camera.rs` | Mostly yes *(replace `CREATE_NO_WINDOW` / `.exe` path & plugin download URL for macOS/Linux)* |
+| **Config & i18n** | `src/config.rs`, `src/i18n.rs`, `locales/*.json` | Mostly yes *(update `AppConfig::config_dir()` to `~/Library/Application Support/BambuStatus` on macOS or `$XDG_CONFIG_HOME/bambu-status` on Linux)* |
+| **UI, Tray & Startup** | `src/main.rs`, `src/flyout.rs`, `src/settings_ui.rs`, `src/tray_icon.rs`, `src/startup.rs` | **Windows-only** (replace per platform) |
+
+### What's needed to port to macOS or Linux
+
+1. **Extract or reuse the core modules** (`telemetry`, `mqtt`, `cloud`, `discovery`, `camera`, `config`, `i18n`) — ideally into a shared `lib.rs` or workspace crate (`bambu-core`).
+2. **Replace the 5 OS/UI modules** behind `#[cfg(target_os = "...")]`:
+   - **Tray / Menu Bar (`tray_icon.rs`)**:
+     - *macOS:* `NSStatusItem` (via `objc2-app-kit` / `tray-icon` crate) + `NSMenu` / `NSPopover`.
+     - *Linux:* StatusNotifierItem / AppIndicator (`ksni` or `tray-icon` crate).
+   - **Status Popup & Settings UI (`flyout.rs`, `settings_ui.rs`, `main.rs`)**:
+     - *macOS:* Native AppKit / SwiftUI popover (via FFI/UniFFI) or lightweight Rust UI (`iced` / `slint` / `egui`).
+     - *Linux:* GTK4 (`gtk4-rs`), `slint`, or `egui`.
+   - **Auto-start on login (`startup.rs`)**:
+     - *macOS:* `SMAppService` or `~/Library/LaunchAgents/com.bambustatus.app.plist`.
+     - *Linux:* XDG autostart `.desktop` entry in `~/.config/autostart/bambu-status.desktop`.
+   - **Config & FFmpeg paths (`config.rs`, `camera.rs`)**:
+     - Use standard OS config directories and check `ffmpeg` in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, or download static macOS/Linux FFmpeg builds.
+
+If you create a macOS or Linux fork (or want to contribute cross-platform support upstream), feel free to open an Issue or PR — I'd love to link to community ports or merge shared core refactoring!
 
 ## Roadmap — v2 (Print Farm Edition)
 

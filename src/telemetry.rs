@@ -143,6 +143,8 @@ pub struct CameraSnapshot {
     pub source_label: String,
     pub status_hint: String,
     pub fetching: bool,
+    pub is_live_streaming: bool,
+    pub needs_ffmpeg: bool,
 }
 
 #[derive(Clone, Debug)]

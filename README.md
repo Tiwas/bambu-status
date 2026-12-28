@@ -19,10 +19,12 @@ A tiny, native Windows system tray application built in **Rust + Win32 + Direct2
   - Temperatures: single or dual nozzles (with active nozzle indicator), heatbed, and chamber (including active heater target).
   - Fans & extras: Part, Aux, Chamber, and Heatbreak fans, Wi-Fi RSSI, chamber light, hotend size/material, SD/AI/Timelapse indicators, and HMS alert codes.
   - **AMS & Aux / External Filaments**: Visual color swatches (including split dual-color swatches), material type, remaining % bar, active loaded spool highlight, AMS humidity, temperature, drying timer (AMS 2 Pro / HT), and **Aux / External Spool** color & material (`vt_tray` & `vir_slot`).
-- **Configurable Camera Snapshots**:
-  - **X2D / H2D / X1 / P2S**: Silent single-frame capture from `rtsps://` port `322` using `ffmpeg.exe` (auto-detected from `PATH`, next to the `.exe`, or set in Settings).
-  - **P1P / P1S / A1 / A1 mini**: Native pure-Rust TLS JPEG capture on TCP port `6000` (zero external dependencies).
-  - **Cloud Cover Fallback & Custom HTTP URL**: Automatically falls back to the Bambu Cloud print preview image when local camera isn't configured, or point it to any custom HTTP snapshot URL (e.g., `go2rtc`).
+- **Snapshot & Live Camera Preview**:
+  - **One-click `Snapshot` ↔ `Live` toggle** right in the camera header! Live preview streams continuously only while the Full View popup is open, and immediately stops when hidden or switched to Compact View (0% idle CPU).
+  - **Built-in Private FFmpeg Plugin Installer**: For RTSPS printers (**X2D / H2D / H2S / X1C / X1E / P2S**), click **Install Camera Plugin (FFmpeg)** directly in the app or Settings to automatically download and extract only `ffmpeg.exe` into `%APPDATA%\BambuStatus\plugins\` (private to Bambu Status — no system PATH pollution).
+  - **P1P / P1S / A1 / A1 mini**: Native pure-Rust live & snapshot TLS JPEG stream on TCP port `6000` (zero external tools needed).
+  - **In-app LAN Video Setup Guide (`?`)**: Built-in step-by-step instructions for enabling **LAN Mode Liveview** on the printer touchscreen (works even while staying connected to Bambu Cloud!).
+  - **Cloud Cover Fallback & Custom HTTP URL**: Falls back to Bambu Cloud print preview when local camera isn't configured, or use any custom HTTP snapshot URL (e.g., `go2rtc`).
   - **Snapshot Frequency Presets**: Choose `Manual only (Off)`, `10s`, `30s`, `1m`, `2m`, `5m`, `10m`, `15m`, or `30m`, plus smart power-saving when idle and hidden.
 - **Windows Integration**:
   - Dynamic tray icon with live progress ring, color-coded status, and hover tooltip.

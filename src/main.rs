@@ -12,6 +12,7 @@ mod startup;
 mod telemetry;
 mod tray_icon;
 
+use crate::camera::LiveViewState;
 use crate::config::AppConfig;
 use crate::flyout::{
     FlyoutRenderer, HitAction, COMPACT_HEIGHT_DIP, COMPACT_WIDTH_DIP, FLYOUT_MAX_HEIGHT_DIP,
@@ -76,8 +77,10 @@ struct AppUiState {
     pending_notifs: Arc<Mutex<Vec<NotificationEvent>>>,
     pending_cfg: Arc<Mutex<Option<AppConfig>>>,
     config_tx: watch::Sender<AppConfig>,
+    live_view_tx: watch::Sender<LiveViewState>,
     cam_refresh_tx: mpsc::UnboundedSender<Option<String>>,
     popup_visible: Arc<AtomicBool>,
+    ffmpeg_installing: Arc<AtomicBool>,
     tokio_handle: tokio::runtime::Handle,
     tray: TrayManager,
     renderer: FlyoutRenderer,
@@ -117,6 +120,101 @@ impl AppUiState {
         let has_alert = !active.hms_alerts.is_empty() || active.print_error != 0;
         self.tray
             .update(&active.state, active.progress_pct, has_alert, &tip);
+    }
+
+    fn notify_live_view(&self, visible: bool) {
+        let active_id = if self.cfg.printers.is_empty() {
+            None
+        } else {
+            Some(self.active_printer().printer_id)
+        };
+        let _ = self.live_view_tx.send(LiveViewState {
+            popup_visible: visible,
+            active_printer_id: active_id,
+        });
+    }
+
+    fn toggle_camera_live(&mut self) {
+        self.cfg.camera_live = !self.cfg.camera_live;
+        let _ = self.cfg.save();
+        let _ = self.config_tx.send(self.cfg.clone());
+        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        self.notify_live_view(visible);
+        if !self.cfg.camera_live {
+            let active_id = self.active_printer().printer_id;
+            let _ = self.cam_refresh_tx.send(Some(active_id));
+        }
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn start_ffmpeg_plugin_install(&mut self) {
+        if self.ffmpeg_installing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let active_id = self.active_printer().printer_id;
+        let telem = self.telemetry.clone();
+        let flag = self.ffmpeg_installing.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        let cfg_tx = self.config_tx.clone();
+        let cfg_snapshot = self.cfg.clone();
+        let cam_tx = self.cam_refresh_tx.clone();
+
+        self.tokio_handle.spawn(async move {
+            let telem_prog = telem.clone();
+            let pid_prog = active_id.clone();
+            let res = camera::install_ffmpeg_plugin(move |_pct, msg| {
+                if let Ok(mut map) = telem_prog.lock() {
+                    if let Some(t) = map.get_mut(&pid_prog) {
+                        t.camera.status_hint = msg.to_string();
+                        t.camera.fetching = true;
+                        t.camera.needs_ffmpeg = false;
+                    }
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut core::ffi::c_void),
+                        WM_APP_TELEMETRY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .await;
+
+            flag.store(false, Ordering::SeqCst);
+            match res {
+                Ok(_) => {
+                    if let Ok(mut map) = telem.lock() {
+                        if let Some(t) = map.get_mut(&active_id) {
+                            t.camera.status_hint = "FFmpeg camera plugin installed! Connecting...".to_string();
+                            t.camera.fetching = false;
+                            t.camera.needs_ffmpeg = false;
+                        }
+                    }
+                    let _ = cfg_tx.send(cfg_snapshot);
+                    let _ = cam_tx.send(Some(active_id));
+                }
+                Err(e) => {
+                    if let Ok(mut map) = telem.lock() {
+                        if let Some(t) = map.get_mut(&active_id) {
+                            t.camera.status_hint = format!("FFmpeg install failed: {e}");
+                            t.camera.fetching = false;
+                            t.camera.needs_ffmpeg = true;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut core::ffi::c_void),
+                    WM_APP_TELEMETRY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn show_flyout(&mut self) {
@@ -178,9 +276,10 @@ impl AppUiState {
             );
             let _ = SetForegroundWindow(self.hwnd);
             self.popup_visible.store(true, Ordering::Relaxed);
+            self.notify_live_view(true);
             // If active printer has no camera snapshot yet, trigger one right when popup opens
             let active = self.active_printer();
-            if !active.is_demo && active.camera.jpeg_bytes.is_empty() && !active.camera.fetching {
+            if !active.is_demo && !self.cfg.camera_live && active.camera.jpeg_bytes.is_empty() && !active.camera.fetching {
                 let _ = self.cam_refresh_tx.send(Some(active.printer_id));
             }
             let _ = InvalidateRect(self.hwnd, None, false);
@@ -191,6 +290,7 @@ impl AppUiState {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             self.popup_visible.store(false, Ordering::Relaxed);
+            self.notify_live_view(false);
             // Release Direct2D GPU render target & decoded bitmap so idle footprint stays minimal!
             self.renderer.release_gpu_resources();
         }
@@ -292,6 +392,7 @@ impl AppUiState {
     fn toggle_compact_view(&mut self) {
         self.cfg.compact_view = !self.cfg.compact_view;
         let _ = self.cfg.save();
+        let _ = self.config_tx.send(self.cfg.clone());
         self.renderer.scroll_y = 0.0;
         self.show_flyout();
     }
@@ -457,8 +558,13 @@ fn main() {
     let pending_notifs: Arc<Mutex<Vec<NotificationEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_cfg: Arc<Mutex<Option<AppConfig>>> = Arc::new(Mutex::new(None));
     let popup_visible = Arc::new(AtomicBool::new(false));
+    let ffmpeg_installing = Arc::new(AtomicBool::new(false));
 
     let (config_tx, config_rx) = watch::channel(cfg.clone());
+    let (live_view_tx, live_view_rx) = watch::channel(LiveViewState {
+        popup_visible: false,
+        active_printer_id: cfg.printers.first().map(|p| p.id.clone()),
+    });
     let (cam_refresh_tx, cam_refresh_rx) = mpsc::unbounded_channel();
 
     // Create main Win32 flyout/tray window
@@ -523,6 +629,7 @@ fn main() {
     let notifs_bg = pending_notifs.clone();
     let popup_bg = popup_visible.clone();
     let config_rx_cam = config_rx.clone();
+    let config_rx_live = config_rx.clone();
 
     std::thread::Builder::new()
         .name("bambu-io".to_string())
@@ -556,10 +663,16 @@ fn main() {
                     config_rx_cam,
                     cam_refresh_rx,
                     popup_bg,
+                    telem_bg.clone(),
+                    notify_ui.clone(),
+                );
+                let live_task = camera::run_live_camera_supervisor(
+                    config_rx_live,
+                    live_view_rx,
                     telem_bg,
                     notify_ui,
                 );
-                tokio::join!(mqtt_task, cam_task);
+                tokio::join!(mqtt_task, cam_task, live_task);
             });
         })
         .expect("Failed to spawn IO thread");
@@ -576,8 +689,10 @@ fn main() {
         pending_notifs,
         pending_cfg,
         config_tx,
+        live_view_tx,
         cam_refresh_tx,
         popup_visible,
+        ffmpeg_installing,
         tokio_handle,
         tray,
         renderer,
@@ -768,6 +883,7 @@ unsafe extern "system" fn main_wnd_proc(
                         let _ = st.cfg.save();
                         st.renderer.scroll_y = 0.0;
                         st.renderer.selected_spool = None;
+                        st.notify_live_view(true);
                         st.update_tray();
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -784,6 +900,15 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     HitAction::ToggleCompact => {
                         st.toggle_compact_view();
+                    }
+                    HitAction::ToggleCameraLive => {
+                        st.toggle_camera_live();
+                    }
+                    HitAction::InstallFfmpegPlugin => {
+                        st.start_ffmpeg_plugin_install();
+                    }
+                    HitAction::ShowLanVideoGuide => {
+                        settings_ui::show_guide_dialog(hwnd, &st.i18n);
                     }
                     HitAction::RefreshCamera => {
                         let active_id = st.active_printer().printer_id;
@@ -830,6 +955,7 @@ unsafe extern "system" fn main_wnd_proc(
                 &st.i18n,
                 st.cfg.stay_on_top,
                 st.cfg.compact_view,
+                st.cfg.camera_live,
                 st.cfg.snapshot_interval_secs,
                 st.hover_pt,
             );

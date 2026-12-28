@@ -8,7 +8,7 @@ authors = ["BambuStatus Contributors"]
 
 [dependencies]
 # Async runtime (single-threaded / minimal features for low footprint)
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "process"] }
 socket2 = "0.6"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -19,7 +19,9 @@ webpki-roots = "0.26"
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 
 # HTTP client for Bambu Cloud API & HTTP snapshots
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "stream"] }
+futures-util = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Serialization & time
 serde = { version = "1", features = ["derive"] }

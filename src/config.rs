@@ -225,6 +225,9 @@ pub struct AppConfig {
     /// Snapshot refresh interval in seconds. `0` = manual refresh only.
     #[serde(default = "default_snapshot_interval")]
     pub snapshot_interval_secs: u64,
+    /// When true, streams continuous live camera preview while the full popup is visible.
+    #[serde(default)]
+    pub camera_live: bool,
     #[serde(default = "default_true")]
     pub smart_camera_pause: bool,
     #[serde(default = "default_true")]
@@ -266,6 +269,7 @@ impl Default for AppConfig {
         Self {
             language: default_language(),
             snapshot_interval_secs: default_snapshot_interval(),
+            camera_live: false,
             smart_camera_pause: true,
             notifications_enabled: true,
             stay_on_top: false,
@@ -299,6 +303,10 @@ impl AppConfig {
 
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("config.json")
+    }
+
+    pub fn plugins_dir() -> PathBuf {
+        Self::config_dir().join("plugins")
     }
 
     pub fn locale_dirs() -> Vec<PathBuf> {

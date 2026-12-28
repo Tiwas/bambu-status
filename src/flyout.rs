@@ -39,6 +39,9 @@ pub enum HitAction {
     SelectSpool(u16),
     ToggleStayOnTop,
     ToggleCompact,
+    ToggleCameraLive,
+    InstallFfmpegPlugin,
+    ShowLanVideoGuide,
     RefreshCamera,
     OpenSettings,
     HideWindow,
@@ -252,6 +255,7 @@ impl FlyoutRenderer {
         i18n: &I18n,
         stay_on_top: bool,
         compact_view: bool,
+        camera_live: bool,
         snapshot_interval_secs: u64,
         hover_pt: Option<(f32, f32)>,
     ) {
@@ -526,17 +530,19 @@ impl FlyoutRenderer {
                 // 5. AMS & FILAMENTS SECTION
                 y = self.draw_filaments_section(&rt, t, i18n, pad, y, inner_w, scroll_top);
 
-                // 6. CAMERA SNAPSHOT SECTION
+                // 6. CAMERA SNAPSHOT / LIVE SECTION
                 y = self.draw_camera_section(
                     &rt,
                     t,
                     i18n,
                     cam_bmp.as_ref(),
+                    camera_live,
                     snapshot_interval_secs,
                     pad,
                     y,
                     inner_w,
                     scroll_top,
+                    hover_pt,
                 );
 
                 rt.PopAxisAlignedClip();
@@ -1760,26 +1766,73 @@ impl FlyoutRenderer {
         t: &PrinterTelemetry,
         i18n: &I18n,
         bmp: Option<&ID2D1Bitmap>,
+        camera_live: bool,
         snapshot_interval_secs: u64,
         x: f32,
         y: f32,
         w: f32,
         scroll_top: f32,
+        hover_pt: Option<(f32, f32)>,
     ) -> f32 {
+        let sec_label = if camera_live {
+            i18n.t("section.camera_live")
+        } else {
+            i18n.t("section.camera")
+        };
+
+        let mut title_x = x + 2.0;
+        if t.camera.is_live_streaming {
+            fill_circle(rt, x + 6.0, y + 10.0, 3.5, rgb(0x22C55E));
+            title_x = x + 14.0;
+        }
         draw_text(
             rt,
             &self.f_section,
-            i18n.t("section.camera"),
-            rect(x + 2.0, y, x + w * 0.48, y + 16.0),
-            rgb(0x64748B),
+            sec_label,
+            rect(title_x, y, x + 132.0, y + 20.0),
+            if t.camera.is_live_streaming {
+                rgb(0x4ADE80)
+            } else {
+                rgb(0x64748B)
+            },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         );
 
-        let freq_txt = format_interval_short(snapshot_interval_secs, i18n);
+        // Right-aligned camera header controls: [Live / Snapshot] [?]
+        let help_r = rect(x + w - 22.0, y, x + w, y + 20.0);
+        let live_r = rect(help_r.left - 58.0, y, help_r.left - 4.0, y + 20.0);
+        let live_lbl = if camera_live {
+            i18n.t("label.live")
+        } else {
+            i18n.t("label.snapshot")
+        };
+        draw_button(rt, &self.f_small_bold, live_r, live_lbl, hover_pt, camera_live);
+        draw_button(rt, &self.f_small_bold, help_r, "?", hover_pt, false);
+
+        if live_r.bottom > scroll_top {
+            self.hit_regions.push(HitRegion {
+                rect: rect(live_r.left, live_r.top.max(scroll_top), live_r.right, live_r.bottom),
+                action: HitAction::ToggleCameraLive,
+            });
+            self.hit_regions.push(HitRegion {
+                rect: rect(help_r.left, help_r.top.max(scroll_top), help_r.right, help_r.bottom),
+                action: HitAction::ShowLanVideoGuide,
+            });
+        }
+
+        let freq_txt = if camera_live {
+            if t.camera.is_live_streaming {
+                "6 FPS".to_string()
+            } else {
+                i18n.t("label.live").to_string()
+            }
+        } else {
+            format_interval_short(snapshot_interval_secs, i18n)
+        };
         let meta = if let Some(ts) = t.camera.updated_at {
-            format!("{} • {} • {}", ts.format("%H:%M:%S"), t.camera.source_label, freq_txt)
+            format!("{} • {}", ts.format("%H:%M:%S"), t.camera.source_label)
         } else if t.camera.fetching {
             i18n.t("camera.fetching").to_string()
         } else {
@@ -1789,29 +1842,36 @@ impl FlyoutRenderer {
             rt,
             &self.f_small,
             &meta,
-            rect(x + w * 0.36, y, x + w - 4.0, y + 16.0),
+            rect(x + 114.0, y, live_r.left - 6.0, y + 20.0),
             rgb(0x94A3B8),
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         );
 
-        let top = y + 18.0;
-        let box_h = if bmp.is_some() { 196.0f32 } else { 72.0f32 };
+        let top = y + 24.0;
+        let extra_install_h = if t.camera.needs_ffmpeg { 34.0 } else { 0.0 };
+        let box_h = if bmp.is_some() {
+            196.0 + extra_install_h
+        } else {
+            76.0 + extra_install_h
+        };
         let card = rect(x, top, x + w, top + box_h);
         fill_round_rect(rt, card, 10.0, rgb(0x151820));
         stroke_round_rect(rt, card, 10.0, rgb(0x252B36), 1.0);
+
+        let content_bottom = top + box_h - extra_install_h;
 
         if let Some(bitmap) = bmp {
             let bsz = bitmap.GetSize();
             if bsz.width > 0.0 && bsz.height > 0.0 {
                 let avail_w = w - 8.0;
-                let avail_h = box_h - 8.0;
+                let avail_h = (content_bottom - top) - 8.0;
                 let scale = (avail_w / bsz.width).min(avail_h / bsz.height);
                 let dw = bsz.width * scale;
                 let dh = bsz.height * scale;
                 let dx = x + (w - dw) * 0.5;
-                let dy = top + (box_h - dh) * 0.5;
+                let dy = top + ((content_bottom - top) - dh) * 0.5;
                 let dst = rect(dx, dy, dx + dw, dy + dh);
                 rt.DrawBitmap(
                     bitmap,
@@ -1821,8 +1881,23 @@ impl FlyoutRenderer {
                     None,
                 );
             }
-            if card.bottom > scroll_top {
-                let hit = rect(card.left, card.top.max(scroll_top), card.right, card.bottom);
+            // Show non-empty status hint as subtle dark bar over bottom of preview (e.g. port 322 closed while showing Cloud Cover)
+            if !t.camera.status_hint.is_empty() {
+                let bar_r = rect(x + 6.0, content_bottom - 26.0, x + w - 6.0, content_bottom - 4.0);
+                fill_round_rect(rt, bar_r, 5.0, with_alpha(rgb(0x0B0E14), 0.85));
+                draw_text(
+                    rt,
+                    &self.f_small,
+                    &t.camera.status_hint,
+                    rect(bar_r.left + 8.0, bar_r.top, bar_r.right - 8.0, bar_r.bottom),
+                    rgb(0xFDE68A),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                );
+            }
+            if content_bottom > scroll_top {
+                let hit = rect(card.left, card.top.max(scroll_top), card.right, content_bottom);
                 self.hit_regions.push(HitRegion {
                     rect: hit,
                     action: HitAction::OpenSnapshotImage,
@@ -1838,17 +1913,36 @@ impl FlyoutRenderer {
                 rt,
                 &self.f_small,
                 hint,
-                rect(x + 14.0, top + 8.0, x + w - 14.0, top + box_h - 8.0),
+                rect(x + 14.0, top + 6.0, x + w - 14.0, content_bottom - 6.0),
                 rgb(0x94A3B8),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 true,
             );
-            if card.bottom > scroll_top {
-                let hit = rect(card.left, card.top.max(scroll_top), card.right, card.bottom);
+            if !t.camera.needs_ffmpeg && content_bottom > scroll_top {
+                let hit = rect(card.left, card.top.max(scroll_top), card.right, content_bottom);
                 self.hit_regions.push(HitRegion {
                     rect: hit,
                     action: HitAction::RefreshCamera,
+                });
+            }
+        }
+
+        // One-click private FFmpeg plugin install button inside camera card when needed!
+        if t.camera.needs_ffmpeg {
+            let btn_r = rect(x + 14.0, content_bottom + 2.0, x + w - 14.0, top + box_h - 6.0);
+            draw_button(
+                rt,
+                &self.f_small_bold,
+                btn_r,
+                i18n.t("label.install_ffmpeg"),
+                hover_pt,
+                true,
+            );
+            if btn_r.bottom > scroll_top {
+                self.hit_regions.push(HitRegion {
+                    rect: rect(btn_r.left, btn_r.top.max(scroll_top), btn_r.right, btn_r.bottom),
+                    action: HitAction::InstallFfmpegPlugin,
                 });
             }
         }

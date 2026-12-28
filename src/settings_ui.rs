@@ -1,3 +1,4 @@
+use crate::camera;
 use crate::cloud::{self, LoginResult};
 use crate::config::{
     AppConfig, CameraMode, CloudRegion, ConnectionMode, PrinterConfig, PrinterModel,
@@ -29,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_CLOUD_RESULT: u32 = WM_APP + 50;
 const WM_SCAN_RESULT: u32 = WM_APP + 51;
+const WM_FFMPEG_PROGRESS: u32 = WM_APP + 52;
 
 // Control IDs
 const IDC_PRINTER_LIST: i32 = 101;
@@ -56,6 +58,9 @@ const IDC_CLOUD_STATUS: i32 = 207;
 const IDC_LANG: i32 = 301;
 const IDC_INTERVAL: i32 = 302;
 const IDC_FFMPEG: i32 = 303;
+const IDC_BTN_INSTALL_FFMPEG: i32 = 310;
+const IDC_BTN_LAN_VIDEO_GUIDE: i32 = 311;
+const IDC_CHK_CAM_LIVE: i32 = 312;
 const IDC_CHK_STAY_ON_TOP: i32 = 304;
 const IDC_CHK_COMPACT: i32 = 309;
 const IDC_CHK_STARTUP: i32 = 305;
@@ -92,6 +97,7 @@ enum CloudAsyncReply {
 
 struct SettingsState {
     cfg: AppConfig,
+    i18n: I18n,
     languages: Vec<(String, String)>,
     tokio: TokioHandle,
     on_apply: Arc<dyn Fn(AppConfig) + Send + Sync>,
@@ -100,6 +106,7 @@ struct SettingsState {
     pending_tfa_key: Option<String>,
     pending_cloud_result: Arc<Mutex<Option<CloudAsyncReply>>>,
     pending_scan_result: Arc<Mutex<Option<DiscoveryReport>>>,
+    pending_ffmpeg_msg: Arc<Mutex<Option<(String, Option<Result<String, String>>)>>>,
 }
 
 static REGISTER_ONCE: std::sync::Once = std::sync::Once::new();
@@ -158,9 +165,9 @@ pub fn open_settings_window(
             hwnd,
             None,
             s(160),
-            s(90),
+            s(70),
             s(820),
-            s(630),
+            s(676),
             windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
 
@@ -184,6 +191,7 @@ pub fn open_settings_window(
         let languages = i18n.available_languages();
         let state = Box::new(SettingsState {
             cfg: cfg.clone(),
+            i18n: i18n.clone(),
             languages: languages.clone(),
             tokio,
             on_apply,
@@ -192,6 +200,7 @@ pub fn open_settings_window(
             pending_tfa_key: None,
             pending_cloud_result: Arc::new(Mutex::new(None)),
             pending_scan_result: Arc::new(Mutex::new(None)),
+            pending_ffmpeg_msg: Arc::new(Mutex::new(None)),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -360,7 +369,7 @@ unsafe fn build_controls(
     );
 
     // --- RIGHT COLUMN BOTTOM: GENERAL & CAMERA ---
-    make_group(parent, hinst, font, i18n.t("settings.general_group"), s(rx), s(266), s(rw), s(280));
+    make_group(parent, hinst, font, i18n.t("settings.general_group"), s(rx), s(266), s(rw), s(324));
 
     let mut gy = 286;
     make_label(parent, hinst, font, i18n.t("settings.language"), s(rx + 12), s(gy + 3), s(134), s(20));
@@ -392,7 +401,20 @@ unsafe fn build_controls(
 
     make_label(parent, hinst, font, i18n.t("settings.ffmpeg_path"), s(rx + 12), s(gy + 3), s(134), s(20));
     make_edit(parent, hinst, font, &cfg.ffmpeg_path, s(rx + 150), s(gy), s(212), s(24), IDC_FFMPEG, false);
-    gy += 30;
+    gy += 28;
+
+    let ff_label = if camera::find_ffmpeg(&cfg.ffmpeg_path).is_some() {
+        format!("{} (OK)", i18n.t("settings.install_ffmpeg"))
+    } else {
+        i18n.t("settings.install_ffmpeg").to_string()
+    };
+    make_button(parent, hinst, font, &ff_label, s(rx + 12), s(gy), s(206), s(26), IDC_BTN_INSTALL_FFMPEG);
+    make_button(parent, hinst, font, i18n.t("label.lan_video_help"), s(rx + 224), s(gy), s(138), s(26), IDC_BTN_LAN_VIDEO_GUIDE);
+    gy += 32;
+
+    let chk_live = make_checkbox(parent, hinst, font, i18n.t("settings.camera_live"), s(rx + 12), s(gy), s(352), s(21), IDC_CHK_CAM_LIVE);
+    set_check(chk_live, cfg.camera_live);
+    gy += 23;
 
     let chk_pin = make_checkbox(parent, hinst, font, i18n.t("settings.stay_on_top"), s(rx + 12), s(gy), s(352), s(21), IDC_CHK_STAY_ON_TOP);
     set_check(chk_pin, cfg.stay_on_top);
@@ -418,8 +440,8 @@ unsafe fn build_controls(
     set_check(chk_demo, cfg.demo_mode);
 
     // --- BOTTOM BAR ---
-    make_button(parent, hinst, font, i18n.t("settings.save"), s(546), s(552), s(126), s(32), IDC_BTN_SAVE);
-    make_button(parent, hinst, font, i18n.t("settings.cancel"), s(680), s(552), s(110), s(32), IDC_BTN_CLOSE);
+    make_button(parent, hinst, font, i18n.t("settings.save"), s(546), s(598), s(126), s(32), IDC_BTN_SAVE);
+    make_button(parent, hinst, font, i18n.t("settings.cancel"), s(680), s(598), s(110), s(32), IDC_BTN_CLOSE);
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -470,6 +492,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 IDC_BTN_CLOUD_VERIFY => {
                     handle_cloud_verify(hwnd, st);
                 }
+                IDC_BTN_INSTALL_FFMPEG => {
+                    handle_install_ffmpeg(hwnd, st);
+                }
+                IDC_BTN_LAN_VIDEO_GUIDE => {
+                    show_guide_dialog(hwnd, &st.i18n);
+                }
                 IDC_BTN_SAVE => {
                     handle_save(hwnd, st);
                 }
@@ -477,6 +505,34 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_FFMPEG_PROGRESS => {
+            let item = st.pending_ffmpeg_msg.lock().ok().and_then(|mut g| g.take());
+            if let Some((status_txt, done)) = item {
+                set_ctrl_text(hwnd, IDC_BTN_INSTALL_FFMPEG, &status_txt);
+                if let Some(res) = done {
+                    match res {
+                        Ok(path) => {
+                            let ok_lbl = format!("{} (OK)", st.i18n.t("settings.install_ffmpeg"));
+                            set_ctrl_text(hwnd, IDC_BTN_INSTALL_FFMPEG, &ok_lbl);
+                            show_msg(
+                                hwnd,
+                                &format!("FFmpeg camera plugin installed privately at:\n{path}\n\nClick 'Save & Apply' to start using Live / RTSPS camera!"),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            set_ctrl_text(
+                                hwnd,
+                                IDC_BTN_INSTALL_FFMPEG,
+                                st.i18n.t("settings.install_ffmpeg"),
+                            );
+                            show_msg(hwnd, &format!("FFmpeg install failed: {e}"), true);
+                        }
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -627,6 +683,59 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe fn handle_install_ffmpeg(hwnd: HWND, st: &mut SettingsState) {
+    set_ctrl_text(hwnd, IDC_BTN_INSTALL_FFMPEG, "Downloading... 0%");
+    let slot = st.pending_ffmpeg_msg.clone();
+    let hwnd_raw = hwnd.0 as usize;
+
+    st.tokio.spawn(async move {
+        let slot_prog = slot.clone();
+        let res = camera::install_ffmpeg_plugin(move |pct, msg| {
+            let short = if pct < 92 {
+                format!("Downloading... {pct}%")
+            } else {
+                msg.to_string()
+            };
+            if let Ok(mut g) = slot_prog.lock() {
+                *g = Some((short, None));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut core::ffi::c_void),
+                    WM_FFMPEG_PROGRESS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })
+        .await;
+
+        let final_res = res.map(|p| p.display().to_string());
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(("Done".to_string(), Some(final_res)));
+        }
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut core::ffi::c_void),
+                WM_FFMPEG_PROGRESS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+pub unsafe fn show_guide_dialog(parent: HWND, i18n: &I18n) {
+    let body = to_wide(i18n.t("camera.lan_guide_body"));
+    let title = to_wide(i18n.t("camera.lan_guide_title"));
+    let _ = MessageBoxW(
+        parent,
+        PCWSTR(body.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        MB_OK | MB_ICONINFORMATION,
+    );
 }
 
 unsafe fn handle_scan_lan(hwnd: HWND, st: &mut SettingsState) {
@@ -858,6 +967,7 @@ unsafe fn handle_save(hwnd: HWND, st: &mut SettingsState) {
         st.cfg.snapshot_interval_secs = *secs;
     }
     st.cfg.ffmpeg_path = get_ctrl_text(hwnd, IDC_FFMPEG).trim().to_string();
+    st.cfg.camera_live = get_check(hwnd, IDC_CHK_CAM_LIVE);
     st.cfg.stay_on_top = get_check(hwnd, IDC_CHK_STAY_ON_TOP);
     st.cfg.compact_view = get_check(hwnd, IDC_CHK_COMPACT);
     st.cfg.notifications_enabled = get_check(hwnd, IDC_CHK_NOTIFY);

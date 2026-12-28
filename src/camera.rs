@@ -467,18 +467,28 @@ async fn stream_rtsps_ffmpeg_live(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "200000",
+            "-analyzeduration",
+            "500000",
             "-rtsp_transport",
             "tcp",
             "-i",
             &url,
             "-vf",
-            "fps=6,scale=640:-2",
+            "scale=640:-2",
+            "-r",
+            "5",
             "-f",
-            "image2pipe",
-            "-vcodec",
             "mjpeg",
             "-q:v",
             "5",
+            "-flush_packets",
+            "1",
             "-",
         ])
         .stdout(Stdio::piped())
@@ -500,14 +510,21 @@ async fn stream_rtsps_ffmpeg_live(
         set_live_flag(telemetry, &printer.id, true);
         let mut accum: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut chunk = [0u8; 8192];
+        let mut got_first = false;
 
         loop {
-            match tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut chunk)).await {
+            let read_timeout = if got_first {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(20)
+            };
+            match tokio::time::timeout(read_timeout, stdout.read(&mut chunk)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => {
                     accum.extend_from_slice(&chunk[..n]);
                     // Extract complete JPEG frames (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9)
                     while let Some(frame) = extract_next_jpeg(&mut accum) {
+                        got_first = true;
                         push_live_frame(telemetry, &printer.id, frame, "LIVE :322");
                         notify_ui(None);
                     }
@@ -783,15 +800,23 @@ async fn capture_rtsps_ffmpeg(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "200000",
+            "-analyzeduration",
+            "500000",
             "-rtsp_transport",
             "tcp",
             "-i",
             &url,
             "-frames:v",
             "1",
+            "-vf",
+            "scale=960:-2",
             "-f",
-            "image2pipe",
-            "-vcodec",
             "mjpeg",
             "-q:v",
             "4",

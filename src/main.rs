@@ -47,13 +47,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_RIGHTALIGN, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const WM_APP_TELEMETRY: u32 = WM_APP + 10;
@@ -238,10 +240,20 @@ impl AppUiState {
                     ((COMPACT_HEIGHT_DIP + extra_tabs) * scale).round() as i32,
                 )
             } else {
-                let w = (FLYOUT_WIDTH_DIP * scale).round() as i32;
-                let h = ((work.bottom - work.top - (24.0 * scale) as i32)
+                let default_w = (FLYOUT_WIDTH_DIP * scale).round() as i32;
+                let default_h = ((work.bottom - work.top - (20.0 * scale) as i32)
                     .min((FLYOUT_MAX_HEIGHT_DIP * scale).round() as i32))
                 .max((420.0 * scale).round() as i32);
+                let w = self
+                    .cfg
+                    .window_width
+                    .unwrap_or(default_w)
+                    .clamp((360.0 * scale).round() as i32, (960.0 * scale).round() as i32);
+                let h = self
+                    .cfg
+                    .window_height
+                    .unwrap_or(default_h)
+                    .clamp((320.0 * scale).round() as i32, (work.bottom - work.top).max(420));
                 (w, h)
             };
 
@@ -397,15 +409,18 @@ impl AppUiState {
         self.show_flyout();
     }
 
-    fn save_pinned_position(&mut self) {
-        if !self.cfg.stay_on_top {
-            return;
-        }
+    fn save_window_geometry(&mut self) {
         unsafe {
             let mut rc = RECT::default();
             if GetWindowRect(self.hwnd, &mut rc).is_ok() {
-                self.cfg.pinned_x = Some(rc.left);
-                self.cfg.pinned_y = Some(rc.top);
+                if self.cfg.stay_on_top {
+                    self.cfg.pinned_x = Some(rc.left);
+                    self.cfg.pinned_y = Some(rc.top);
+                }
+                if !self.cfg.compact_view {
+                    self.cfg.window_width = Some(rc.right - rc.left);
+                    self.cfg.window_height = Some(rc.bottom - rc.top);
+                }
                 let _ = self.cfg.save();
             }
         }
@@ -815,8 +830,56 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            st.save_pinned_position();
+            st.save_window_geometry();
             LRESULT(0)
+        }
+        WM_SIZE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let scale = dpi / 96.0;
+                if st.cfg.compact_view {
+                    (*mmi).ptMinTrackSize.x = (300.0 * scale).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (160.0 * scale).round() as i32;
+                } else {
+                    (*mmi).ptMinTrackSize.x = (360.0 * scale).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (320.0 * scale).round() as i32;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let b = ((6.0 * dpi) / 96.0).round() as i32;
+                let left = sx < rc.left + b;
+                let right = sx >= rc.right - b;
+                let top = sy < rc.top + b;
+                let bottom = sy >= rc.bottom - b;
+
+                let hit = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTLEFT),
+                    (_, true, _, _) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(code) = hit {
+                    return LRESULT(code as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {

@@ -29,7 +29,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 pub const FLYOUT_WIDTH_DIP: f32 = 432.0;
-pub const FLYOUT_MAX_HEIGHT_DIP: f32 = 760.0;
+pub const FLYOUT_MAX_HEIGHT_DIP: f32 = 845.0;
 pub const COMPACT_WIDTH_DIP: f32 = 348.0;
 pub const COMPACT_HEIGHT_DIP: f32 = 176.0;
 
@@ -1851,8 +1851,9 @@ impl FlyoutRenderer {
 
         let top = y + 24.0;
         let extra_install_h = if t.camera.needs_ffmpeg { 34.0 } else { 0.0 };
+        let img_h = (w * 0.49).clamp(186.0, 380.0);
         let box_h = if bmp.is_some() {
-            196.0 + extra_install_h
+            img_h + extra_install_h
         } else {
             76.0 + extra_install_h
         };

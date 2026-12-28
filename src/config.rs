@@ -241,6 +241,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub pinned_y: Option<i32>,
     #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
+    #[serde(default)]
     pub ffmpeg_path: String,
     #[serde(default)]
     pub demo_mode: bool,
@@ -276,6 +280,8 @@ impl Default for AppConfig {
             compact_view: false,
             pinned_x: None,
             pinned_y: None,
+            window_width: None,
+            window_height: None,
             ffmpeg_path: String::new(),
             demo_mode: true, // Starts in Demo Mode until user adds a printer
             active_printer_index: 0,

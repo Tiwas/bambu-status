@@ -79,7 +79,11 @@ pub struct FilamentTray {
 
 impl FilamentTray {
     pub fn is_empty(&self) -> bool {
-        self.material.is_empty() && self.color_rgb.is_none()
+        self.material.is_empty() && self.sub_brand.is_empty() && self.color_rgb.is_none()
+    }
+
+    pub fn is_empty_external(&self) -> bool {
+        self.material.is_empty() && self.sub_brand.is_empty()
     }
 }
 
@@ -1009,6 +1013,10 @@ fn merge_tray_fields(tray: &mut FilamentTray, obj: &serde_json::Map<String, Valu
 
 fn parse_hex_rgb(hex: &str) -> Option<u32> {
     let trimmed = hex.trim().trim_start_matches('#');
+    // 8-char RGBA with 00 alpha (e.g. "00000000") means empty/unset slot in Bambu MQTT
+    if trimmed.len() == 8 && &trimmed[6..8] == "00" {
+        return None;
+    }
     if trimmed.len() >= 6 {
         u32::from_str_radix(&trimmed[0..6], 16).ok()
     } else {
@@ -1149,5 +1157,20 @@ mod tests {
         assert_eq!(t.remaining_mins, 93);
         assert_eq!(t.ams_units.len(), 1);
         assert_eq!(t.nozzles[0].temp.current, 220.0);
+
+        // vir_slot with one empty ("00000000") slot and one populated PETG slot
+        let vir = br#"{"print":{"vir_slot":[
+            {"id":"254","tray_type":"","tray_color":"00000000"},
+            {"id":"255","tray_type":"PETG","tray_color":"161616FF"}
+        ]}}"#;
+        assert!(t.merge_mqtt_json(vir));
+        let active_ext: Vec<_> = t
+            .external_spools
+            .iter()
+            .filter(|e| !e.is_empty_external())
+            .collect();
+        assert_eq!(active_ext.len(), 1);
+        assert_eq!(active_ext[0].material, "PETG");
+        assert_eq!(active_ext[0].color_rgb, Some(0x161616));
     }
 }

@@ -793,7 +793,7 @@ impl FlyoutRenderer {
                     }
                 }
                 for ext in &t.external_spools {
-                    if !ext.is_empty() && sx <= w - pad - 86.0 {
+                    if !ext.is_empty_external() && sx <= w - pad - 86.0 {
                         if t.active_tray == Some(ext.id as u16) {
                             fill_circle(rt, sx, sy, 10.5, rgb(0x00AE42));
                             active_mat = format!("Aux {}", ext.material);
@@ -1282,7 +1282,9 @@ impl FlyoutRenderer {
         y: f32,
         w: f32,
     ) -> f32 {
-        if t.ams_units.is_empty() && t.external_spools.iter().all(|e| e.is_empty()) {
+        if t.ams_units.is_empty()
+            && t.external_spools.iter().all(|e| e.is_empty_external())
+        {
             return y;
         }
 
@@ -1302,8 +1304,11 @@ impl FlyoutRenderer {
             cy = self.draw_ams_unit(rt, unit, t.active_tray, i18n, x, cy, w);
         }
 
-        let non_empty_ext: Vec<&FilamentTray> =
-            t.external_spools.iter().filter(|e| !e.is_empty()).collect();
+        let non_empty_ext: Vec<&FilamentTray> = t
+            .external_spools
+            .iter()
+            .filter(|e| !e.is_empty_external())
+            .collect();
         for (idx, ext) in non_empty_ext.iter().enumerate() {
             let row_h = 34.0f32;
             let r = rect(x, cy, x + w, cy + row_h);

@@ -1,5 +1,6 @@
 use crate::cloud;
 use crate::config::{AppConfig, CameraMode, ConnectionMode, PrinterConfig};
+use crate::discovery;
 use crate::mqtt::{build_insecure_tls_config, TelemetryMap, UiNotifier};
 use crate::telemetry::PrintState;
 use chrono::Local;
@@ -225,11 +226,43 @@ fn set_live_flag(telemetry: &TelemetryMap, id: &str, live: bool) {
 }
 
 async fn run_live_stream_for_printer(
-    printer: PrinterConfig,
+    mut printer: PrinterConfig,
     cfg: AppConfig,
     telemetry: TelemetryMap,
     notify_ui: UiNotifier,
 ) {
+    // Auto-discover local Wi-Fi IP by serial if missing (e.g. printer was imported via Bambu Cloud!)
+    if printer.ip.trim().is_empty() && !printer.serial.trim().is_empty() {
+        update_camera_hint(
+            &telemetry,
+            &printer.id,
+            "Auto-discovering printer's local Wi-Fi IP...",
+            true,
+            false,
+        );
+        notify_ui(None);
+        let report = discovery::discover_printers(None).await;
+        if let Some(found) = report
+            .printers
+            .iter()
+            .find(|d| d.serial.eq_ignore_ascii_case(printer.serial.trim()))
+        {
+            printer.ip = found.ip.clone();
+            // Persist discovered IP into config.json so future launches connect instantly
+            let mut saved_cfg = AppConfig::load();
+            if let Some(p) = saved_cfg
+                .printers
+                .iter_mut()
+                .find(|p| p.serial.eq_ignore_ascii_case(printer.serial.trim()))
+            {
+                if p.ip.trim().is_empty() {
+                    p.ip = found.ip.clone();
+                    let _ = saved_cfg.save();
+                }
+            }
+        }
+    }
+
     let has_lan_creds = !printer.ip.trim().is_empty() && !printer.access_code.trim().is_empty();
     let mode = resolve_camera_mode(&printer, &cfg, has_lan_creds);
 
@@ -271,13 +304,13 @@ async fn run_live_stream_for_printer(
                 notify_ui(None);
                 return;
             };
-            // Fast pre-flight check on port 322 so user gets a clear message if LAN Mode Liveview is off
+            // Fast pre-flight check on port 322 so user gets a clear message if LAN Only Preview is off
             if !check_tcp_port_open(printer.ip.trim(), 322).await {
                 update_camera_hint(
                     &telemetry,
                     &printer.id,
                     &format!(
-                        "Port 322 is closed on {} — enable 'LAN Mode Liveview' on printer screen (click ? for guide)",
+                        "Port 322 is closed on {} — enable 'LAN Only Preview' / 'LAN Mode Liveview' on printer screen (click ? for guide)",
                         printer.ip.trim()
                     ),
                     false,
@@ -315,7 +348,7 @@ async fn run_live_stream_for_printer(
             update_camera_hint(
                 &telemetry,
                 &printer.id,
-                "Cloud mode only provides print preview. Set Local IP + enable LAN Mode Liveview for Live video (click ?)",
+                "Could not find printer on local Wi-Fi. Set Local IP in Settings + enable 'LAN Only Preview' (click ?)",
                 false,
                 false,
             );

@@ -556,27 +556,31 @@ unsafe extern "system" fn settings_wnd_proc(
                     show_msg(hwnd, &msg_txt, false);
                 } else {
                     let first = &printers[0];
-                    // If this serial already exists (e.g. imported from Cloud), preserve its access code!
-                    let existing = st
+                    // If this serial already exists (e.g. imported from Cloud), preserve its access code & connection mode and update its IP!
+                    let mut existing_conn = 0usize;
+                    if let Some(ex) = st
                         .cfg
                         .printers
-                        .iter()
+                        .iter_mut()
                         .find(|p| p.serial.eq_ignore_ascii_case(&first.serial))
-                        .cloned();
-                    set_ctrl_text(hwnd, IDC_NAME, &first.name);
-                    set_ctrl_text(hwnd, IDC_IP, &first.ip);
-                    set_ctrl_text(hwnd, IDC_SERIAL, &first.serial);
-                    if let Some(ref ex) = existing {
+                    {
+                        ex.ip = first.ip.clone();
                         if !ex.access_code.is_empty() {
                             set_ctrl_text(hwnd, IDC_ACCESS_CODE, &ex.access_code);
                         }
+                        if ex.connection == ConnectionMode::Cloud {
+                            existing_conn = 1;
+                        }
                     }
+                    set_ctrl_text(hwnd, IDC_NAME, &first.name);
+                    set_ctrl_text(hwnd, IDC_IP, &first.ip);
+                    set_ctrl_text(hwnd, IDC_SERIAL, &first.serial);
                     let model_idx = PrinterModel::ALL
                         .iter()
                         .position(|m| m == &first.model)
                         .unwrap_or(0);
                     set_combo_sel(hwnd, IDC_MODEL, model_idx);
-                    set_combo_sel(hwnd, IDC_CONN, 0);
+                    set_combo_sel(hwnd, IDC_CONN, existing_conn);
 
                     let summary = if printers.len() == 1 {
                         format!(
@@ -644,6 +648,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             {
                                 existing.name = imp.name;
                                 existing.model = imp.model;
+                                if existing.ip.is_empty() && !imp.ip.is_empty() {
+                                    existing.ip = imp.ip;
+                                }
                                 if existing.access_code.is_empty() {
                                     existing.access_code = imp.access_code;
                                 }
@@ -872,9 +879,20 @@ unsafe fn handle_cloud_login(hwnd: HWND, st: &mut SettingsState) {
                 let devices = cloud::fetch_bound_devices(&region, &access_token)
                     .await
                     .unwrap_or_default();
+                let lan_report = discovery::discover_printers(None).await;
                 let imported = devices
                     .iter()
-                    .map(cloud::cloud_device_to_config)
+                    .map(|d| {
+                        let mut pc = cloud::cloud_device_to_config(d);
+                        if let Some(local) = lan_report
+                            .printers
+                            .iter()
+                            .find(|lp| lp.serial.eq_ignore_ascii_case(&pc.serial))
+                        {
+                            pc.ip = local.ip.clone();
+                        }
+                        pc
+                    })
                     .collect();
                 CloudAsyncReply::SignedIn {
                     region,
@@ -930,9 +948,20 @@ unsafe fn handle_cloud_verify(hwnd: HWND, st: &mut SettingsState) {
                     let devices = cloud::fetch_bound_devices(&region, &access_token)
                         .await
                         .unwrap_or_default();
+                    let lan_report = discovery::discover_printers(None).await;
                     let imported = devices
                         .iter()
-                        .map(cloud::cloud_device_to_config)
+                        .map(|d| {
+                            let mut pc = cloud::cloud_device_to_config(d);
+                            if let Some(local) = lan_report
+                                .printers
+                                .iter()
+                                .find(|lp| lp.serial.eq_ignore_ascii_case(&pc.serial))
+                            {
+                                pc.ip = local.ip.clone();
+                            }
+                            pc
+                        })
                         .collect();
                     CloudAsyncReply::SignedIn {
                         region,
@@ -957,6 +986,45 @@ unsafe fn handle_cloud_verify(hwnd: HWND, st: &mut SettingsState) {
 }
 
 unsafe fn handle_save(hwnd: HWND, st: &mut SettingsState) {
+    // Automatically commit any unsaved edits in the currently displayed printer fields!
+    let serial = get_ctrl_text(hwnd, IDC_SERIAL).trim().to_string();
+    if !serial.is_empty() {
+        let name = get_ctrl_text(hwnd, IDC_NAME).trim().to_string();
+        let ip = get_ctrl_text(hwnd, IDC_IP).trim().to_string();
+        let access_code = get_ctrl_text(hwnd, IDC_ACCESS_CODE).trim().to_string();
+        let camera_url = get_ctrl_text(hwnd, IDC_CAM_URL).trim().to_string();
+        let model = PrinterModel::ALL
+            .get(get_combo_sel(hwnd, IDC_MODEL))
+            .cloned()
+            .unwrap_or(PrinterModel::H2D);
+        let conn = if get_combo_sel(hwnd, IDC_CONN) == 1 {
+            ConnectionMode::Cloud
+        } else {
+            ConnectionMode::Lan
+        };
+        let camera_mode = CameraMode::ALL
+            .get(get_combo_sel(hwnd, IDC_CAM_MODE))
+            .cloned()
+            .unwrap_or(CameraMode::Auto);
+
+        if let Some(existing) = st
+            .cfg
+            .printers
+            .iter_mut()
+            .find(|p| p.serial.eq_ignore_ascii_case(&serial))
+        {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+            existing.model = model;
+            existing.connection = conn;
+            existing.ip = ip;
+            existing.access_code = access_code;
+            existing.camera_mode = camera_mode;
+            existing.camera_url = camera_url;
+        }
+    }
+
     let lang_idx = get_combo_sel(hwnd, IDC_LANG);
     if let Some((code, _)) = st.languages.get(lang_idx) {
         st.cfg.language = code.clone();

@@ -931,6 +931,9 @@ impl PrinterTelemetry {
                 self.external_spools.last_mut().unwrap()
             };
             merge_tray_fields(tray, obj);
+            if tray.remain_pct == Some(0) {
+                tray.remain_pct = None;
+            }
         } else if let Some(arr) = val.as_array() {
             for (idx, item) in arr.iter().enumerate() {
                 let Some(obj) = item.as_object() else {
@@ -948,6 +951,10 @@ impl PrinterTelemetry {
                     self.external_spools.last_mut().unwrap()
                 };
                 merge_tray_fields(tray, obj);
+                // External/virtual spools have no RFID remaining sensor and report 0
+                if tray.remain_pct == Some(0) {
+                    tray.remain_pct = None;
+                }
             }
         }
         self.external_spools.sort_by_key(|t| t.id);

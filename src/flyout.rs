@@ -1377,11 +1377,11 @@ impl FlyoutRenderer {
             if let Some(bt) = ext.bed_temp {
                 sub_parts.push(format!("Bed {bt}°C"));
             }
+            if let Some(d) = ext.diameter_mm {
+                sub_parts.push(format!("{d:.2}mm"));
+            }
             if let Some(k) = ext.k_factor {
                 sub_parts.push(format!("K:{k:.3}"));
-            }
-            if let Some(hex) = ext.color_rgb {
-                sub_parts.push(format!("#{hex:06X}"));
             }
             let line2 = sub_parts.join("  •  ");
 
@@ -1842,10 +1842,30 @@ unsafe fn draw_spool_swatch(
         rt.PopAxisAlignedClip();
     }
 
-    // Center spool hub hole
-    fill_circle(rt, cx, cy, radius * 0.32, rgb(0x12151B));
-    // Crisp ring outline so white/black filaments both look clean
-    if let Ok(brush) = rt.CreateSolidColorBrush(&with_alpha(rgb(0xFFFFFF), 0.28), None) {
+    // Center spool hub hole: use a subtle light hub dot on very dark/black spools so it clearly looks filled
+    let is_very_dark = tray
+        .color_rgb
+        .map(|c| {
+            let r = (c >> 16) & 0xFF;
+            let g = (c >> 8) & 0xFF;
+            let b = c & 0xFF;
+            r < 45 && g < 45 && b < 45
+        })
+        .unwrap_or(false);
+    fill_circle(
+        rt,
+        cx,
+        cy,
+        radius * 0.28,
+        if is_very_dark { rgb(0x475569) } else { rgb(0x12151B) },
+    );
+    // Crisp ring outline (brighter on dark spools so black filament stands out clearly from dark UI)
+    let outline = if is_very_dark {
+        with_alpha(rgb(0xCBD5E1), 0.72)
+    } else {
+        with_alpha(rgb(0xFFFFFF), 0.30)
+    };
+    if let Ok(brush) = rt.CreateSolidColorBrush(&outline, None) {
         rt.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: cx, y: cy },
@@ -1853,7 +1873,7 @@ unsafe fn draw_spool_swatch(
                 radiusY: radius,
             },
             &brush,
-            1.0,
+            if is_very_dark { 1.3 } else { 1.0 },
             None,
         );
     }

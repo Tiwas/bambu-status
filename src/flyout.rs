@@ -35,7 +35,6 @@ pub const COMPACT_HEIGHT_DIP: f32 = 176.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitAction {
-    SelectPrinter(usize),
     SelectSpool(u16),
     ToggleStayOnTop,
     ToggleCompact,
@@ -250,8 +249,7 @@ impl FlyoutRenderer {
         &mut self,
         hwnd: HWND,
         dpi: f32,
-        printers: &[PrinterTelemetry],
-        active_idx: usize,
+        printer: &PrinterTelemetry,
         i18n: &I18n,
         stay_on_top: bool,
         compact_view: bool,
@@ -267,12 +265,11 @@ impl FlyoutRenderer {
         let _ = &self.dwrite_factory;
 
         if compact_view {
-            self.render_compact(&rt, printers, active_idx, i18n, stay_on_top, hover_pt);
+            self.render_compact(&rt, printer, i18n, stay_on_top, hover_pt);
             return;
         }
 
-        let active = printers.get(active_idx).or_else(|| printers.first());
-        let cam_bmp = active.and_then(|t| self.decode_camera_bitmap(&rt, &t.camera.jpeg_bytes));
+        let cam_bmp = self.decode_camera_bitmap(&rt, &printer.camera.jpeg_bytes);
 
         unsafe {
             let size = rt.GetSize();
@@ -286,62 +283,20 @@ impl FlyoutRenderer {
             let inner_w = w - pad * 2.0;
 
             // --- Fixed Header Bar (not scrolled) ---
-            let mut header_y = 12.0f32;
+            let header_y = 12.0f32;
 
-            // Multi-printer tabs if > 1 printer
-            if printers.len() > 1 {
-                let mut tx = pad;
-                for (idx, p) in printers.iter().enumerate() {
-                    let tab_w = ((inner_w - 6.0 * (printers.len() as f32 - 1.0))
-                        / printers.len() as f32)
-                        .clamp(72.0, 140.0);
-                    let r = rect(tx, header_y, tx + tab_w, header_y + 24.0);
-                    let is_sel = idx == active_idx;
-                    let fill = if is_sel { rgb(0x1F2937) } else { rgb(0x181B22) };
-                    fill_round_rect(&rt, r, 6.0, fill);
-                    if is_sel {
-                        stroke_round_rect(&rt, r, 6.0, rgb(0x00AE42), 1.2);
-                    }
-                    // Tiny state dot
-                    fill_circle(
-                        &rt,
-                        tx + 10.0,
-                        header_y + 12.0,
-                        3.5,
-                        state_color(&p.state, !p.hms_alerts.is_empty()),
-                    );
-                    draw_text(
-                        &rt,
-                        &self.f_small_bold,
-                        &p.name,
-                        rect(tx + 18.0, header_y, tx + tab_w - 6.0, header_y + 24.0),
-                        if is_sel { rgb(0xF8FAFC) } else { rgb(0x94A3B8) },
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: r,
-                        action: HitAction::SelectPrinter(idx),
-                    });
-                    tx += tab_w + 6.0;
-                }
-                header_y += 30.0;
-            }
-
-            // Header title + action buttons (Compact, Pin, Refresh, Settings, and Close when pinned)
+            // Header title + action buttons (Compact, Pin, Refresh, Settings, Minimize-to-tray)
             let btn_h = 24.0f32;
             let mut right_cursor = w - pad;
 
-            if stay_on_top {
-                let close_r = rect(right_cursor - 22.0, header_y, right_cursor, header_y + btn_h);
-                draw_button(&rt, &self.f_small_bold, close_r, "×", hover_pt, false);
-                self.hit_regions.push(HitRegion {
-                    rect: close_r,
-                    action: HitAction::HideWindow,
-                });
-                right_cursor = close_r.left - 4.0;
-            }
+            // Always show a dedicated Minimize-to-tray button (—) so users can hide without quitting!
+            let min_r = rect(right_cursor - 24.0, header_y, right_cursor, header_y + btn_h);
+            draw_button(&rt, &self.f_small_bold, min_r, "—", hover_pt, false);
+            self.hit_regions.push(HitRegion {
+                rect: min_r,
+                action: HitAction::HideWindow,
+            });
+            right_cursor = min_r.left - 4.0;
 
             let settings_r = rect(right_cursor - 60.0, header_y, right_cursor, header_y + btn_h);
             right_cursor = settings_r.left - 4.0;
@@ -402,7 +357,8 @@ impl FlyoutRenderer {
                 action: HitAction::OpenSettings,
             });
 
-            if let Some(t) = active {
+            {
+                let t = printer;
                 // Printer name (also serves as drag handle when pinned)
                 let title_right = cmp_r.left - 8.0;
                 draw_text(
@@ -579,14 +535,11 @@ impl FlyoutRenderer {
     fn render_compact(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        printers: &[PrinterTelemetry],
-        active_idx: usize,
+        printer: &PrinterTelemetry,
         i18n: &I18n,
         stay_on_top: bool,
         hover_pt: Option<(f32, f32)>,
     ) {
-        let active = printers.get(active_idx).or_else(|| printers.first());
-
         unsafe {
             let size = rt.GetSize();
             let w = size.width;
@@ -598,59 +551,18 @@ impl FlyoutRenderer {
             let pad = 11.0f32;
             let mut y = 9.0f32;
 
-            // Multi-printer tabs if > 1 printer
-            if printers.len() > 1 {
-                let inner_w = w - pad * 2.0;
-                let mut tx = pad;
-                for (idx, p) in printers.iter().enumerate() {
-                    let tab_w = ((inner_w - 5.0 * (printers.len() as f32 - 1.0))
-                        / printers.len() as f32)
-                        .clamp(64.0, 120.0);
-                    let r = rect(tx, y, tx + tab_w, y + 20.0);
-                    let is_sel = idx == active_idx;
-                    fill_round_rect(rt, r, 5.0, if is_sel { rgb(0x1F2937) } else { rgb(0x181B22) });
-                    if is_sel {
-                        stroke_round_rect(rt, r, 5.0, rgb(0x00AE42), 1.1);
-                    }
-                    fill_circle(
-                        rt,
-                        tx + 9.0,
-                        y + 10.0,
-                        3.0,
-                        state_color(&p.state, !p.hms_alerts.is_empty()),
-                    );
-                    draw_text(
-                        rt,
-                        &self.f_small_bold,
-                        &p.name,
-                        rect(tx + 16.0, y, tx + tab_w - 4.0, y + 20.0),
-                        if is_sel { rgb(0xF8FAFC) } else { rgb(0x94A3B8) },
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: r,
-                        action: HitAction::SelectPrinter(idx),
-                    });
-                    tx += tab_w + 5.0;
-                }
-                y += 24.0;
-            }
-
-            // Compact header: [Status dot + Name] ... [Full] [Pin] [×]
+            // Compact header: [Status dot + Name] ... [Full] [Pin] [—]
             let btn_h = 22.0f32;
             let mut right_cursor = w - pad;
 
-            if stay_on_top {
-                let close_r = rect(right_cursor - 22.0, y, right_cursor, y + btn_h);
-                draw_button(rt, &self.f_small_bold, close_r, "×", hover_pt, false);
-                self.hit_regions.push(HitRegion {
-                    rect: close_r,
-                    action: HitAction::HideWindow,
-                });
-                right_cursor = close_r.left - 4.0;
-            }
+            // Always show Minimize-to-tray button (—)
+            let min_r = rect(right_cursor - 22.0, y, right_cursor, y + btn_h);
+            draw_button(rt, &self.f_small_bold, min_r, "—", hover_pt, false);
+            self.hit_regions.push(HitRegion {
+                rect: min_r,
+                action: HitAction::HideWindow,
+            });
+            right_cursor = min_r.left - 4.0;
 
             let pin_label = if stay_on_top {
                 i18n.t("label.pinned")
@@ -676,7 +588,8 @@ impl FlyoutRenderer {
 
             self.header_bottom_dip = y + btn_h + 4.0;
 
-            if let Some(t) = active {
+            {
+                let t = printer;
                 let accent = state_color(&t.state, !t.hms_alerts.is_empty());
                 fill_circle(rt, pad + 5.0, y + 11.0, 4.0, accent);
                 draw_text(

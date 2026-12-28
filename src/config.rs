@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -240,6 +241,9 @@ pub struct AppConfig {
     pub pinned_x: Option<i32>,
     #[serde(default)]
     pub pinned_y: Option<i32>,
+    /// Optional per-printer saved window positions `(x, y)` for multi-printer floating windows.
+    #[serde(default)]
+    pub printer_positions: HashMap<String, (i32, i32)>,
     #[serde(default)]
     pub window_width: Option<i32>,
     #[serde(default)]
@@ -280,6 +284,7 @@ impl Default for AppConfig {
             compact_view: false,
             pinned_x: None,
             pinned_y: None,
+            printer_positions: HashMap::new(),
             window_width: None,
             window_height: None,
             ffmpeg_path: String::new(),

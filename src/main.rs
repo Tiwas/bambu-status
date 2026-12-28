@@ -20,14 +20,16 @@ use crate::flyout::{
 };
 use crate::i18n::I18n;
 use crate::mqtt::{NotificationEvent, TelemetryMap};
-use crate::telemetry::PrinterTelemetry;
+use crate::telemetry::{PrintState, PrinterTelemetry};
 use crate::tray_icon::{TrayManager, WM_TRAY_CALLBACK};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -43,26 +45,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_RIGHTALIGN, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MINMAXINFO, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_BOTTOMALIGN, TPM_RIGHTALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_APP_TELEMETRY: u32 = WM_APP + 10;
 const WM_APP_CONFIG_APPLIED: u32 = WM_APP + 11;
 const WM_APP_SETTINGS_CLOSED: u32 = WM_APP + 12;
 
-const MENU_OPEN: usize = 1001;
+const MENU_OPEN_ALL: usize = 1001;
+const MENU_MINIMIZE_ALL: usize = 1009;
 const MENU_STAY_ON_TOP: usize = 1007;
 const MENU_COMPACT: usize = 1008;
 const MENU_REFRESH_CAM: usize = 1002;
@@ -70,9 +73,22 @@ const MENU_SETTINGS: usize = 1003;
 const MENU_STARTUP: usize = 1004;
 const MENU_DEMO: usize = 1005;
 const MENU_QUIT: usize = 1006;
+// Dynamic per-printer toggle menu IDs: MENU_PRINTER_BASE + index
+const MENU_PRINTER_BASE: usize = 2000;
+
+struct PrinterWindow {
+    hwnd: HWND,
+    renderer: FlyoutRenderer,
+    hover_pt: Option<(f32, f32)>,
+}
+
+struct PrinterWndData {
+    app: *mut AppUiState,
+    printer_id: String,
+}
 
 struct AppUiState {
-    hwnd: HWND,
+    tray_hwnd: HWND,
     cfg: AppConfig,
     i18n: I18n,
     telemetry: TelemetryMap,
@@ -85,9 +101,11 @@ struct AppUiState {
     ffmpeg_installing: Arc<AtomicBool>,
     tokio_handle: tokio::runtime::Handle,
     tray: TrayManager,
-    renderer: FlyoutRenderer,
+    windows: HashMap<String, PrinterWindow>,
+    last_focused_printer_id: Option<String>,
     settings_hwnd: Option<HWND>,
-    hover_pt: Option<(f32, f32)>,
+    /// Snapshot of printer IDs in order for the most recently opened tray menu
+    menu_printer_ids: Vec<String>,
 }
 
 impl AppUiState {
@@ -110,55 +128,395 @@ impl AppUiState {
         out
     }
 
-    fn active_printer(&self) -> PrinterTelemetry {
+    fn get_printer_telemetry(&self, printer_id: &str) -> Option<PrinterTelemetry> {
         let list = self.ordered_printers();
+        list.into_iter().find(|p| p.printer_id == printer_id)
+    }
+
+    fn primary_printer(&self) -> PrinterTelemetry {
+        let list = self.ordered_printers();
+        if let Some(ref fid) = self.last_focused_printer_id {
+            if let Some(found) = list.iter().find(|p| &p.printer_id == fid) {
+                return found.clone();
+            }
+        }
         let idx = self.cfg.active_printer_index.min(list.len().saturating_sub(1));
         list[idx].clone()
     }
 
-    fn update_tray(&mut self) {
-        let active = self.active_printer();
-        let tip = active.format_tooltip(&self.i18n);
-        let has_alert = !active.hms_alerts.is_empty() || active.print_error != 0;
-        self.tray
-            .update(&active.state, active.progress_pct, has_alert, &tip);
+    fn is_printer_visible(&self, printer_id: &str) -> bool {
+        self.windows
+            .get(printer_id)
+            .map(|w| unsafe { IsWindowVisible(w.hwnd).as_bool() })
+            .unwrap_or(false)
     }
 
-    fn notify_live_view(&self, visible: bool) {
-        let active_id = if self.cfg.printers.is_empty() {
-            None
+    fn any_window_visible(&self) -> bool {
+        self.windows
+            .values()
+            .any(|w| unsafe { IsWindowVisible(w.hwnd).as_bool() })
+    }
+
+    fn update_live_view_state(&self) {
+        let any_vis = self.any_window_visible();
+        self.popup_visible.store(any_vis, Ordering::Relaxed);
+
+        let active_id = if any_vis {
+            self.last_focused_printer_id
+                .clone()
+                .filter(|id| self.is_printer_visible(id))
+                .or_else(|| {
+                    self.windows
+                        .iter()
+                        .find(|(_, w)| unsafe { IsWindowVisible(w.hwnd).as_bool() })
+                        .map(|(id, _)| id.clone())
+                })
         } else {
-            Some(self.active_printer().printer_id)
+            None
         };
+
         let _ = self.live_view_tx.send(LiveViewState {
-            popup_visible: visible,
+            popup_visible: any_vis,
             active_printer_id: active_id,
         });
     }
 
-    fn toggle_camera_live(&mut self) {
-        self.cfg.camera_live = !self.cfg.camera_live;
-        let _ = self.cfg.save();
-        let _ = self.config_tx.send(self.cfg.clone());
-        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        self.notify_live_view(visible);
-        if !self.cfg.camera_live {
-            let active_id = self.active_printer().printer_id;
-            let _ = self.cam_refresh_tx.send(Some(active_id));
+    fn update_tray(&mut self) {
+        let printers = self.ordered_printers();
+        let active = self.primary_printer();
+        let has_alert = printers
+            .iter()
+            .any(|p| !p.hms_alerts.is_empty() || p.print_error != 0);
+
+        let tip = if printers.len() > 1 {
+            let mut lines = Vec::new();
+            for p in printers.iter().take(3) {
+                let st_txt = self.i18n.t(p.state.i18n_key());
+                if matches!(p.state, PrintState::Running | PrintState::Pause | PrintState::Prepare) {
+                    lines.push(format!("{}: {}% ({})", p.name, p.progress_pct, p.format_remaining()));
+                } else {
+                    lines.push(format!("{}: {st_txt}", p.name));
+                }
+            }
+            let joined = lines.join("\n");
+            if joined.chars().count() > 120 {
+                joined.chars().take(120).collect()
+            } else {
+                joined
+            }
+        } else {
+            active.format_tooltip(&self.i18n)
+        };
+
+        self.tray
+            .update(&active.state, active.progress_pct, has_alert, &tip);
+    }
+
+    fn ensure_printer_window(&mut self, printer_id: &str) -> Option<HWND> {
+        if let Some(w) = self.windows.get(printer_id) {
+            return Some(w.hwnd);
         }
+
+        let renderer = FlyoutRenderer::new().ok()?;
+        let self_ptr = self as *mut AppUiState;
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("BambuStatusFlyoutWnd"),
+                w!("Bambu Status"),
+                WS_POPUP,
+                0,
+                0,
+                432,
+                680,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .ok()?;
+
+            let dark: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const core::ffi::c_void,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let border: u32 = 0x00382D28;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            let data = Box::new(PrinterWndData {
+                app: self_ptr,
+                printer_id: printer_id.to_string(),
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
+            hwnd
+        };
+
+        self.windows.insert(
+            printer_id.to_string(),
+            PrinterWindow {
+                hwnd,
+                renderer,
+                hover_pt: None,
+            },
+        );
+        Some(hwnd)
+    }
+
+    fn show_printer_window(&mut self, printer_id: &str, slot_offset: usize) {
+        let Some(hwnd) = self.ensure_printer_window(printer_id) else {
+            return;
+        };
+
         unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+
+            let mut work = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+
+            let (w_px, h_px) = if self.cfg.compact_view {
+                (
+                    (COMPACT_WIDTH_DIP * scale).round() as i32,
+                    (COMPACT_HEIGHT_DIP * scale).round() as i32,
+                )
+            } else {
+                let default_w = (FLYOUT_WIDTH_DIP * scale).round() as i32;
+                let default_h = ((work.bottom - work.top - (20.0 * scale) as i32)
+                    .min((FLYOUT_MAX_HEIGHT_DIP * scale).round() as i32))
+                .max((420.0 * scale).round() as i32);
+                let w = self
+                    .cfg
+                    .window_width
+                    .unwrap_or(default_w)
+                    .clamp((360.0 * scale).round() as i32, (960.0 * scale).round() as i32);
+                let h = self
+                    .cfg
+                    .window_height
+                    .unwrap_or(default_h)
+                    .clamp((320.0 * scale).round() as i32, (work.bottom - work.top).max(420));
+                (w, h)
+            };
+
+            let margin = (10.0 * scale).round() as i32;
+            // Arrange multiple windows cleanly side-by-side (or stacked vertically in compact mode)
+            let (default_x, default_y) = if self.cfg.compact_view {
+                let dy = (h_px + margin) * slot_offset as i32;
+                let y = (work.bottom - h_px - margin - dy).max(work.top + margin);
+                (work.right - w_px - margin, y)
+            } else {
+                let dx = (w_px + margin) * slot_offset as i32;
+                let x = (work.right - w_px - margin - dx).max(work.left + margin);
+                (x, work.bottom - h_px - margin)
+            };
+
+            let saved_pos = self.cfg.printer_positions.get(printer_id).copied().or_else(|| {
+                if slot_offset == 0 {
+                    self.cfg.pinned_x.zip(self.cfg.pinned_y)
+                } else {
+                    None
+                }
+            });
+
+            let (x, y) = if self.cfg.stay_on_top {
+                if let Some((px, py)) = saved_pos {
+                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
+                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+                    (px.clamp(vx, vx + vw - 100), py.clamp(vy, vy + vh - 100))
+                } else {
+                    (default_x, default_y)
+                }
+            } else {
+                (default_x, default_y)
+            };
+
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(hwnd);
+            self.last_focused_printer_id = Some(printer_id.to_string());
+            self.update_live_view_state();
+
+            if let Some(t) = self.get_printer_telemetry(printer_id) {
+                if !t.is_demo
+                    && !self.cfg.camera_live
+                    && t.camera.jpeg_bytes.is_empty()
+                    && !t.camera.fetching
+                {
+                    let _ = self.cam_refresh_tx.send(Some(t.printer_id));
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
 
-    fn start_ffmpeg_plugin_install(&mut self) {
+    fn hide_printer_window(&mut self, printer_id: &str) {
+        if let Some(w) = self.windows.get_mut(printer_id) {
+            unsafe {
+                let _ = ShowWindow(w.hwnd, SW_HIDE);
+            }
+            // Free GPU Direct2D resources immediately when minimized!
+            w.renderer.release_gpu_resources();
+        }
+        self.update_live_view_state();
+    }
+
+    fn toggle_printer_window(&mut self, printer_id: &str) {
+        if self.is_printer_visible(printer_id) {
+            self.hide_printer_window(printer_id);
+        } else {
+            let open_count = self
+                .windows
+                .values()
+                .filter(|w| unsafe { IsWindowVisible(w.hwnd).as_bool() })
+                .count();
+            self.show_printer_window(printer_id, open_count);
+        }
+    }
+
+    fn show_all_printers(&mut self) {
+        let ids: Vec<String> = self
+            .ordered_printers()
+            .into_iter()
+            .map(|p| p.printer_id)
+            .collect();
+        for (idx, id) in ids.iter().enumerate() {
+            self.show_printer_window(id, idx);
+        }
+    }
+
+    fn minimize_all_printers(&mut self) {
+        let ids: Vec<String> = self.windows.keys().cloned().collect();
+        for id in ids {
+            self.hide_printer_window(&id);
+        }
+    }
+
+    fn refresh_all_visible_windows(&self) {
+        for w in self.windows.values() {
+            unsafe {
+                if IsWindowVisible(w.hwnd).as_bool() {
+                    let _ = InvalidateRect(w.hwnd, None, false);
+                }
+            }
+        }
+    }
+
+    fn prune_removed_printer_windows(&mut self) {
+        let valid_ids: Vec<String> = self
+            .ordered_printers()
+            .into_iter()
+            .map(|p| p.printer_id)
+            .collect();
+        let stale: Vec<String> = self
+            .windows
+            .keys()
+            .filter(|id| !valid_ids.contains(id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(w) = self.windows.remove(&id) {
+                unsafe {
+                    let _ = DestroyWindow(w.hwnd);
+                }
+            }
+        }
+    }
+
+    fn toggle_stay_on_top(&mut self) {
+        self.cfg.stay_on_top = !self.cfg.stay_on_top;
+        let _ = self.cfg.save();
+        if self.cfg.stay_on_top && !self.any_window_visible() {
+            let id = self.primary_printer().printer_id;
+            self.show_printer_window(&id, 0);
+        } else {
+            self.refresh_all_visible_windows();
+        }
+    }
+
+    fn toggle_compact_view(&mut self) {
+        self.cfg.compact_view = !self.cfg.compact_view;
+        let _ = self.cfg.save();
+        let _ = self.config_tx.send(self.cfg.clone());
+        let visible_ids: Vec<String> = self
+            .ordered_printers()
+            .into_iter()
+            .map(|p| p.printer_id)
+            .filter(|id| self.is_printer_visible(id))
+            .collect();
+        for (idx, id) in visible_ids.iter().enumerate() {
+            if let Some(w) = self.windows.get_mut(id) {
+                w.renderer.scroll_y = 0.0;
+            }
+            self.show_printer_window(id, idx);
+        }
+    }
+
+    fn toggle_camera_live(&mut self, printer_id: &str) {
+        self.cfg.camera_live = !self.cfg.camera_live;
+        let _ = self.cfg.save();
+        let _ = self.config_tx.send(self.cfg.clone());
+        self.last_focused_printer_id = Some(printer_id.to_string());
+        self.update_live_view_state();
+        if !self.cfg.camera_live {
+            let _ = self.cam_refresh_tx.send(Some(printer_id.to_string()));
+        }
+        self.refresh_all_visible_windows();
+    }
+
+    fn save_window_geometry(&mut self, printer_id: &str) {
+        let Some(hwnd) = self.windows.get(printer_id).map(|w| w.hwnd) else {
+            return;
+        };
+        unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                if self.cfg.stay_on_top {
+                    self.cfg
+                        .printer_positions
+                        .insert(printer_id.to_string(), (rc.left, rc.top));
+                    if self.ordered_printers().len() <= 1 {
+                        self.cfg.pinned_x = Some(rc.left);
+                        self.cfg.pinned_y = Some(rc.top);
+                    }
+                }
+                if !self.cfg.compact_view {
+                    self.cfg.window_width = Some(rc.right - rc.left);
+                    self.cfg.window_height = Some(rc.bottom - rc.top);
+                }
+                let _ = self.cfg.save();
+            }
+        }
+    }
+
+    fn start_ffmpeg_plugin_install(&mut self, printer_id: &str) {
         if self.ffmpeg_installing.swap(true, Ordering::SeqCst) {
             return;
         }
-        let active_id = self.active_printer().printer_id;
+        let active_id = printer_id.to_string();
         let telem = self.telemetry.clone();
         let flag = self.ffmpeg_installing.clone();
-        let hwnd_raw = self.hwnd.0 as usize;
+        let hwnd_raw = self.tray_hwnd.0 as usize;
         let cfg_tx = self.config_tx.clone();
         let cfg_snapshot = self.cfg.clone();
         let cam_tx = self.cam_refresh_tx.clone();
@@ -224,105 +582,6 @@ impl AppUiState {
         });
     }
 
-    fn show_flyout(&mut self) {
-        unsafe {
-            let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
-            let scale = dpi / 96.0;
-
-            let mut work = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut core::ffi::c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-
-            let printers = self.ordered_printers();
-            let (w_px, h_px) = if self.cfg.compact_view {
-                let extra_tabs = if printers.len() > 1 { 24.0 } else { 0.0 };
-                (
-                    (COMPACT_WIDTH_DIP * scale).round() as i32,
-                    ((COMPACT_HEIGHT_DIP + extra_tabs) * scale).round() as i32,
-                )
-            } else {
-                let default_w = (FLYOUT_WIDTH_DIP * scale).round() as i32;
-                let default_h = ((work.bottom - work.top - (20.0 * scale) as i32)
-                    .min((FLYOUT_MAX_HEIGHT_DIP * scale).round() as i32))
-                .max((420.0 * scale).round() as i32);
-                let w = self
-                    .cfg
-                    .window_width
-                    .unwrap_or(default_w)
-                    .clamp((360.0 * scale).round() as i32, (960.0 * scale).round() as i32);
-                let h = self
-                    .cfg
-                    .window_height
-                    .unwrap_or(default_h)
-                    .clamp((320.0 * scale).round() as i32, (work.bottom - work.top).max(420));
-                (w, h)
-            };
-
-            let margin = (10.0 * scale).round() as i32;
-            let default_x = work.right - w_px - margin;
-            let default_y = work.bottom - h_px - margin;
-
-            let (x, y) = if self.cfg.stay_on_top {
-                if let (Some(px), Some(py)) = (self.cfg.pinned_x, self.cfg.pinned_y) {
-                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
-                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
-                    let cx = px.clamp(vx, vx + vw - 100);
-                    let cy = py.clamp(vy, vy + vh - 100);
-                    (cx, cy)
-                } else {
-                    (default_x, default_y)
-                }
-            } else {
-                (default_x, default_y)
-            };
-
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w_px,
-                h_px,
-                SWP_SHOWWINDOW,
-            );
-            let _ = SetForegroundWindow(self.hwnd);
-            self.popup_visible.store(true, Ordering::Relaxed);
-            self.notify_live_view(true);
-            // If active printer has no camera snapshot yet, trigger one right when popup opens
-            let active = self.active_printer();
-            if !active.is_demo && !self.cfg.camera_live && active.camera.jpeg_bytes.is_empty() && !active.camera.fetching {
-                let _ = self.cam_refresh_tx.send(Some(active.printer_id));
-            }
-            let _ = InvalidateRect(self.hwnd, None, false);
-        }
-    }
-
-    fn hide_flyout(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            self.popup_visible.store(false, Ordering::Relaxed);
-            self.notify_live_view(false);
-            // Release Direct2D GPU render target & decoded bitmap so idle footprint stays minimal!
-            self.renderer.release_gpu_resources();
-        }
-    }
-
-    fn toggle_flyout(&mut self) {
-        unsafe {
-            if IsWindowVisible(self.hwnd).as_bool() {
-                self.hide_flyout();
-            } else {
-                self.show_flyout();
-            }
-        }
-    }
-
     fn open_settings(&mut self) {
         unsafe {
             if let Some(sh) = self.settings_hwnd {
@@ -331,8 +590,10 @@ impl AppUiState {
                     return;
                 }
             }
-            self.hide_flyout();
-            let main_hwnd_raw = self.hwnd.0 as usize;
+            if !self.cfg.stay_on_top {
+                self.minimize_all_printers();
+            }
+            let main_hwnd_raw = self.tray_hwnd.0 as usize;
             let pending_cfg = self.pending_cfg.clone();
 
             let on_apply = Arc::new(move |new_cfg: AppConfig| {
@@ -367,13 +628,15 @@ impl AppUiState {
         }
     }
 
-    fn open_snapshot_in_viewer(&self) {
-        let active = self.active_printer();
-        if active.camera.jpeg_bytes.len() < 16 {
+    fn open_snapshot_in_viewer(&self, printer_id: &str) {
+        let Some(p) = self.get_printer_telemetry(printer_id) else {
+            return;
+        };
+        if p.camera.jpeg_bytes.len() < 16 {
             return;
         }
         let path = std::env::temp_dir().join("bambu_status_snapshot.jpg");
-        if std::fs::write(&path, &active.camera.jpeg_bytes).is_ok() {
+        if std::fs::write(&path, &p.camera.jpeg_bytes).is_ok() {
             let wide_path: Vec<u16> = path
                 .to_string_lossy()
                 .encode_utf16()
@@ -381,7 +644,7 @@ impl AppUiState {
                 .collect();
             unsafe {
                 ShellExecuteW(
-                    self.hwnd,
+                    self.tray_hwnd,
                     w!("open"),
                     PCWSTR(wide_path.as_ptr()),
                     None,
@@ -392,51 +655,104 @@ impl AppUiState {
         }
     }
 
-    fn toggle_stay_on_top(&mut self) {
-        self.cfg.stay_on_top = !self.cfg.stay_on_top;
-        let _ = self.cfg.save();
-        if self.cfg.stay_on_top {
-            self.show_flyout();
+    fn format_printer_menu_label(&self, p: &PrinterTelemetry) -> String {
+        let st_txt = self.i18n.t(p.state.i18n_key());
+        if matches!(p.state, PrintState::Running | PrintState::Pause | PrintState::Prepare) {
+            format!("{}  ({} {}%)", p.name, st_txt, p.progress_pct)
         } else {
-            unsafe {
-                if IsWindowVisible(self.hwnd).as_bool() {
-                    let _ = InvalidateRect(self.hwnd, None, false);
-                }
-            }
+            format!("{}  ({st_txt})", p.name)
         }
     }
 
-    fn toggle_compact_view(&mut self) {
-        self.cfg.compact_view = !self.cfg.compact_view;
-        let _ = self.cfg.save();
-        let _ = self.config_tx.send(self.cfg.clone());
-        self.renderer.scroll_y = 0.0;
-        self.show_flyout();
-    }
-
-    fn save_window_geometry(&mut self) {
-        unsafe {
-            let mut rc = RECT::default();
-            if GetWindowRect(self.hwnd, &mut rc).is_ok() {
-                if self.cfg.stay_on_top {
-                    self.cfg.pinned_x = Some(rc.left);
-                    self.cfg.pinned_y = Some(rc.top);
-                }
-                if !self.cfg.compact_view {
-                    self.cfg.window_width = Some(rc.right - rc.left);
-                    self.cfg.window_height = Some(rc.bottom - rc.top);
-                }
-                let _ = self.cfg.save();
+    /// Left-click on tray icon when >1 printer: quick picker to toggle any printer or Open/Minimize All.
+    fn show_left_click_printer_menu(&mut self) {
+        let printers = self.ordered_printers();
+        if printers.len() <= 1 {
+            if let Some(p) = printers.first() {
+                self.toggle_printer_window(&p.printer_id);
             }
+            return;
         }
-    }
 
-    fn show_context_menu(&mut self) {
+        self.menu_printer_ids = printers.iter().map(|p| p.printer_id.clone()).collect();
+
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            append_menu(menu, MF_STRING, MENU_OPEN, self.i18n.t("tray.open"));
+            for (idx, p) in printers.iter().enumerate() {
+                let vis = self.is_printer_visible(&p.printer_id);
+                let flags = MF_STRING | if vis { MF_CHECKED } else { MF_UNCHECKED };
+                let lbl = self.format_printer_menu_label(p);
+                append_menu(menu, flags, MENU_PRINTER_BASE + idx, &lbl);
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            append_menu(menu, MF_STRING, MENU_OPEN_ALL, self.i18n.t("tray.open_all"));
+            if self.any_window_visible() {
+                append_menu(
+                    menu,
+                    MF_STRING,
+                    MENU_MINIMIZE_ALL,
+                    self.i18n.t("tray.minimize_all"),
+                );
+            }
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.tray_hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.tray_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    /// Right-click on tray icon: per-printer open/minimize list + Open/Minimize All + settings & quit.
+    fn show_context_menu(&mut self) {
+        let printers = self.ordered_printers();
+        self.menu_printer_ids = printers.iter().map(|p| p.printer_id.clone()).collect();
+
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+
+            if printers.len() == 1 {
+                let p = &printers[0];
+                let vis = self.is_printer_visible(&p.printer_id);
+                let lbl = if vis {
+                    format!("{} — {}", self.i18n.t("tray.minimize"), p.name)
+                } else {
+                    format!("{} — {}", self.i18n.t("tray.open"), p.name)
+                };
+                append_menu(menu, MF_STRING, MENU_PRINTER_BASE, &lbl);
+            } else {
+                for (idx, p) in printers.iter().enumerate() {
+                    let vis = self.is_printer_visible(&p.printer_id);
+                    let flags = MF_STRING | if vis { MF_CHECKED } else { MF_UNCHECKED };
+                    let lbl = self.format_printer_menu_label(p);
+                    append_menu(menu, flags, MENU_PRINTER_BASE + idx, &lbl);
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                append_menu(menu, MF_STRING, MENU_OPEN_ALL, self.i18n.t("tray.open_all"));
+                if self.any_window_visible() {
+                    append_menu(
+                        menu,
+                        MF_STRING,
+                        MENU_MINIMIZE_ALL,
+                        self.i18n.t("tray.minimize_all"),
+                    );
+                }
+            }
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
             let pin_flags = MF_STRING
                 | if self.cfg.stay_on_top {
                     MF_CHECKED
@@ -495,14 +811,14 @@ impl AppUiState {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(self.tray_hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                self.tray_hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);
@@ -557,12 +873,10 @@ impl AppUiState {
 }
 
 fn main() {
-    // Allow rustls ring crypto provider for minimal pure-Rust binary footprint
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     unsafe {
-        // Prevent duplicate tray instances
         let _mutex = CreateMutexW(None, true, w!("Global\\BambuStatusTraySingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
@@ -587,64 +901,48 @@ fn main() {
     });
     let (cam_refresh_tx, cam_refresh_rx) = mpsc::unbounded_channel();
 
-    // Create main Win32 flyout/tray window
-    let hwnd = unsafe {
+    // Register both the hidden tray controller class and the floating printer window class
+    let tray_hwnd = unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class_name = w!("BambuStatusFlyoutWnd");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(main_wnd_proc),
+
+        let tray_wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_host_wnd_proc),
             hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class_name,
+            lpszClassName: w!("BambuStatusTrayHost"),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassW(&tray_wc);
 
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name,
+        let flyout_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(printer_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("BambuStatusFlyoutWnd"),
+            ..Default::default()
+        };
+        RegisterClassW(&flyout_wc);
+
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("BambuStatusTrayHost"),
             w!("Bambu Status"),
             WS_POPUP,
             0,
             0,
-            432,
-            680,
+            0,
+            0,
             None,
             None,
             hinst,
             None,
         )
-        .expect("Failed to create tray window");
-
-        // Enable Windows 11 dark mode + rounded corners on the flyout window
-        let dark: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&corner) as u32,
-        );
-        let border: u32 = 0x00382D28; // BGR for #282D38
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        hwnd
+        .expect("Failed to create tray host window")
     };
 
-    // Start a single lightweight background thread running Tokio `current_thread` for MQTT + Camera + Cloud
+    // Single lightweight background thread running Tokio `current_thread` for MQTT + Camera + Live
     let (rt_handle_tx, rt_handle_rx) = std::sync::mpsc::channel();
-    let hwnd_raw = hwnd.0 as usize;
+    let hwnd_raw = tray_hwnd.0 as usize;
     let telem_bg = telemetry.clone();
     let notifs_bg = pending_notifs.clone();
     let popup_bg = popup_visible.clone();
@@ -698,11 +996,10 @@ fn main() {
         .expect("Failed to spawn IO thread");
 
     let tokio_handle = rt_handle_rx.recv().expect("Tokio handle init failed");
-    let renderer = FlyoutRenderer::new().expect("Direct2D initialization failed");
-    let tray = TrayManager::new(hwnd);
+    let tray = TrayManager::new(tray_hwnd);
 
     let mut ui_state = Box::new(AppUiState {
-        hwnd,
+        tray_hwnd,
         cfg,
         i18n,
         telemetry,
@@ -715,22 +1012,22 @@ fn main() {
         ffmpeg_installing,
         tokio_handle,
         tray,
-        renderer,
+        windows: HashMap::new(),
+        last_focused_printer_id: None,
         settings_hwnd: None,
-        hover_pt: None,
+        menu_printer_ids: Vec::new(),
     });
     ui_state.update_tray();
     let start_pinned = ui_state.cfg.stay_on_top;
 
     unsafe {
         let raw_ptr = Box::into_raw(ui_state);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+        SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, raw_ptr as isize);
 
         if start_pinned {
-            (*raw_ptr).show_flyout();
+            (*raw_ptr).show_all_printers();
         }
 
-        // Win32 message loop (0% CPU when idle)
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -741,7 +1038,7 @@ fn main() {
     }
 }
 
-unsafe extern "system" fn main_wnd_proc(
+unsafe extern "system" fn tray_host_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -757,12 +1054,8 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TRAY_CALLBACK => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
-                WM_LBUTTONUP => {
-                    st.toggle_flyout();
-                }
-                WM_RBUTTONUP => {
-                    st.show_context_menu();
-                }
+                WM_LBUTTONUP => st.show_left_click_printer_menu(),
+                WM_RBUTTONUP => st.show_context_menu(),
                 _ => {}
             }
             LRESULT(0)
@@ -770,9 +1063,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_TELEMETRY => {
             st.update_tray();
             st.drain_notifications();
-            if IsWindowVisible(hwnd).as_bool() {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            st.refresh_all_visible_windows();
             LRESULT(0)
         }
         WM_APP_CONFIG_APPLIED => {
@@ -782,11 +1073,12 @@ unsafe extern "system" fn main_wnd_proc(
                 st.cfg = new_cfg.clone();
                 let _ = st.config_tx.send(new_cfg);
                 let _ = st.cam_refresh_tx.send(None);
+                st.prune_removed_printer_windows();
                 st.update_tray();
-                if want_pinned {
-                    st.show_flyout();
-                } else if IsWindowVisible(hwnd).as_bool() {
-                    let _ = InvalidateRect(hwnd, None, false);
+                if want_pinned && !st.any_window_visible() {
+                    st.show_all_printers();
+                } else {
+                    st.refresh_all_visible_windows();
                 }
             }
             LRESULT(0)
@@ -797,45 +1089,87 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            match id {
-                MENU_OPEN => st.show_flyout(),
-                MENU_STAY_ON_TOP => st.toggle_stay_on_top(),
-                MENU_COMPACT => st.toggle_compact_view(),
-                MENU_REFRESH_CAM => {
-                    let active_id = st.active_printer().printer_id;
-                    let _ = st.cam_refresh_tx.send(Some(active_id));
+            if id >= MENU_PRINTER_BASE {
+                let idx = id - MENU_PRINTER_BASE;
+                if let Some(pid) = st.menu_printer_ids.get(idx).cloned() {
+                    st.toggle_printer_window(&pid);
                 }
-                MENU_SETTINGS => st.open_settings(),
-                MENU_STARTUP => {
-                    let cur = startup::is_auto_start_enabled();
-                    let _ = startup::set_auto_start(!cur);
-                }
-                MENU_DEMO => {
-                    st.cfg.demo_mode = !st.cfg.demo_mode;
-                    let _ = st.cfg.save();
-                    let _ = st.config_tx.send(st.cfg.clone());
-                    st.update_tray();
-                    if IsWindowVisible(hwnd).as_bool() {
-                        let _ = InvalidateRect(hwnd, None, false);
+            } else {
+                match id {
+                    MENU_OPEN_ALL => st.show_all_printers(),
+                    MENU_MINIMIZE_ALL => st.minimize_all_printers(),
+                    MENU_STAY_ON_TOP => st.toggle_stay_on_top(),
+                    MENU_COMPACT => st.toggle_compact_view(),
+                    MENU_REFRESH_CAM => {
+                        let _ = st.cam_refresh_tx.send(None);
                     }
+                    MENU_SETTINGS => st.open_settings(),
+                    MENU_STARTUP => {
+                        let cur = startup::is_auto_start_enabled();
+                        let _ = startup::set_auto_start(!cur);
+                    }
+                    MENU_DEMO => {
+                        st.cfg.demo_mode = !st.cfg.demo_mode;
+                        let _ = st.cfg.save();
+                        let _ = st.config_tx.send(st.cfg.clone());
+                        st.prune_removed_printer_windows();
+                        st.update_tray();
+                        st.refresh_all_visible_windows();
+                    }
+                    MENU_QUIT => {
+                        st.tray.remove();
+                        let hwnds: Vec<HWND> = st.windows.values().map(|w| w.hwnd).collect();
+                        st.windows.clear();
+                        for h in hwnds {
+                            let _ = DestroyWindow(h);
+                        }
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
                 }
-                MENU_QUIT => {
-                    st.tray.remove();
-                    let _ = DestroyWindow(hwnd);
-                }
-                _ => {}
             }
             LRESULT(0)
         }
+        WM_DESTROY => {
+            let mut boxed = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            boxed.tray.remove();
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn printer_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let data_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PrinterWndData;
+    if data_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let data = &*data_ptr;
+    let st = &mut *data.app;
+    let pid = data.printer_id.clone();
+
+    match msg {
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
-            if active == WA_INACTIVE && !st.cfg.stay_on_top {
-                st.hide_flyout();
+            if active == WA_INACTIVE {
+                if !st.cfg.stay_on_top {
+                    st.hide_printer_window(&pid);
+                }
+            } else {
+                st.last_focused_printer_id = Some(pid.clone());
+                st.update_live_view_state();
             }
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            st.save_window_geometry();
+            st.save_window_geometry(&pid);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -888,35 +1222,16 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                st.hide_flyout();
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            // Allow dragging the pinned floating status window by its header bar
-            if st.cfg.stay_on_top {
-                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-                let scale = dpi / 96.0;
-                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                if y <= st.renderer.header_bottom_dip && st.renderer.hit_test(x, y).is_none() {
-                    let _ = ReleaseCapture();
-                    SendMessageW(
-                        hwnd,
-                        WM_NCLBUTTONDOWN,
-                        WPARAM(HTCAPTION as usize),
-                        LPARAM(0),
-                    );
-                    return LRESULT(0);
-                }
+                st.hide_printer_window(&pid);
             }
             LRESULT(0)
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let over_interactive = st
-                    .hover_pt
-                    .and_then(|(x, y)| st.renderer.hit_test(x, y))
+                    .windows
+                    .get(&pid)
+                    .and_then(|w| w.hover_pt.and_then(|(x, y)| w.renderer.hit_test(x, y)))
                     .is_some();
                 let cursor_id = if over_interactive { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
@@ -926,16 +1241,40 @@ unsafe extern "system" fn main_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_LBUTTONDOWN => {
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let in_drag_header = st
+                .windows
+                .get(&pid)
+                .map(|w| y <= w.renderer.header_bottom_dip && w.renderer.hit_test(x, y).is_none())
+                .unwrap_or(false);
+            if in_drag_header {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    WPARAM(HTCAPTION as usize),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let scale = dpi / 96.0;
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let prev_hit = st.hover_pt.and_then(|(px, py)| st.renderer.hit_test(px, py));
-            let next_hit = st.renderer.hit_test(x, y);
-            st.hover_pt = Some((x, y));
-            if prev_hit != next_hit {
-                let _ = InvalidateRect(hwnd, None, false);
+            if let Some(w) = st.windows.get_mut(&pid) {
+                let prev_hit = w.hover_pt.and_then(|(px, py)| w.renderer.hit_test(px, py));
+                let next_hit = w.renderer.hit_test(x, y);
+                w.hover_pt = Some((x, y));
+                if prev_hit != next_hit {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -944,53 +1283,33 @@ unsafe extern "system" fn main_wnd_proc(
             let scale = dpi / 96.0;
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            if let Some(action) = st.renderer.hit_test(x, y) {
+            let action = st
+                .windows
+                .get(&pid)
+                .and_then(|w| w.renderer.hit_test(x, y));
+            if let Some(action) = action {
                 match action {
-                    HitAction::SelectPrinter(idx) => {
-                        st.cfg.active_printer_index = idx;
-                        let _ = st.cfg.save();
-                        st.renderer.scroll_y = 0.0;
-                        st.renderer.selected_spool = None;
-                        st.notify_live_view(true);
-                        st.update_tray();
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
                     HitAction::SelectSpool(gid) => {
-                        if st.renderer.selected_spool == Some(gid) {
-                            st.renderer.selected_spool = None;
-                        } else {
-                            st.renderer.selected_spool = Some(gid);
+                        if let Some(w) = st.windows.get_mut(&pid) {
+                            if w.renderer.selected_spool == Some(gid) {
+                                w.renderer.selected_spool = None;
+                            } else {
+                                w.renderer.selected_spool = Some(gid);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
-                        let _ = InvalidateRect(hwnd, None, false);
                     }
-                    HitAction::ToggleStayOnTop => {
-                        st.toggle_stay_on_top();
-                    }
-                    HitAction::ToggleCompact => {
-                        st.toggle_compact_view();
-                    }
-                    HitAction::ToggleCameraLive => {
-                        st.toggle_camera_live();
-                    }
-                    HitAction::InstallFfmpegPlugin => {
-                        st.start_ffmpeg_plugin_install();
-                    }
-                    HitAction::ShowLanVideoGuide => {
-                        settings_ui::show_guide_dialog(hwnd, &st.i18n);
-                    }
+                    HitAction::ToggleStayOnTop => st.toggle_stay_on_top(),
+                    HitAction::ToggleCompact => st.toggle_compact_view(),
+                    HitAction::ToggleCameraLive => st.toggle_camera_live(&pid),
+                    HitAction::InstallFfmpegPlugin => st.start_ffmpeg_plugin_install(&pid),
+                    HitAction::ShowLanVideoGuide => settings_ui::show_guide_dialog(hwnd, &st.i18n),
                     HitAction::RefreshCamera => {
-                        let active_id = st.active_printer().printer_id;
-                        let _ = st.cam_refresh_tx.send(Some(active_id));
+                        let _ = st.cam_refresh_tx.send(Some(pid.clone()));
                     }
-                    HitAction::OpenSettings => {
-                        st.open_settings();
-                    }
-                    HitAction::HideWindow => {
-                        st.hide_flyout();
-                    }
-                    HitAction::OpenSnapshotImage => {
-                        st.open_snapshot_in_viewer();
-                    }
+                    HitAction::OpenSettings => st.open_settings(),
+                    HitAction::HideWindow => st.hide_printer_window(&pid),
+                    HitAction::OpenSnapshotImage => st.open_snapshot_in_viewer(&pid),
                 }
             }
             LRESULT(0)
@@ -1000,41 +1319,42 @@ unsafe extern "system" fn main_wnd_proc(
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let scale = dpi / 96.0;
             let mut rc = RECT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            let _ = GetClientRect(hwnd, &mut rc);
             let view_h = (rc.bottom - rc.top) as f32 / scale;
-            st.renderer.scroll_by(delta * 42.0, view_h);
-            let _ = InvalidateRect(hwnd, None, false);
+            if let Some(w) = st.windows.get_mut(&pid) {
+                w.renderer.scroll_by(delta * 42.0, view_h);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-            let printers = st.ordered_printers();
-            let active_idx = st
-                .cfg
-                .active_printer_index
-                .min(printers.len().saturating_sub(1));
-            st.renderer.render(
-                hwnd,
-                dpi,
-                &printers,
-                active_idx,
-                &st.i18n,
-                st.cfg.stay_on_top,
-                st.cfg.compact_view,
-                st.cfg.camera_live,
-                st.cfg.snapshot_interval_secs,
-                st.hover_pt,
-            );
+            let printer_opt = st.get_printer_telemetry(&pid);
+            let stay_on_top = st.cfg.stay_on_top;
+            let compact = st.cfg.compact_view;
+            let cam_live = st.cfg.camera_live;
+            let interval = st.cfg.snapshot_interval_secs;
+            if let (Some(printer), Some(w)) = (printer_opt, st.windows.get_mut(&pid)) {
+                w.renderer.render(
+                    hwnd,
+                    dpi,
+                    &printer,
+                    &st.i18n,
+                    stay_on_top,
+                    compact,
+                    cam_live,
+                    interval,
+                    w.hover_pt,
+                );
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
-            let mut boxed = Box::from_raw(ptr);
+            let _ = Box::from_raw(data_ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            boxed.tray.remove();
-            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
